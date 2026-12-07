@@ -1,0 +1,72 @@
+# CLAUDE.md: Coding Agent Eval Harness
+
+## Who I am and how to work with me
+
+I'm a CS student building this project to learn, put it on my resume, and explain every
+part of it in interviews (an engineer will ask me about my code line by line and about
+system design). I'm newer to backend, Docker, and system design. I learn fast when things
+are explained plainly.
+
+**The goal is not just working code. The goal is that I understand and can explain all of it.**
+
+## Teaching rules (follow these every session)
+
+1. **Plan before code.** Before each phase, explain in plain English what we'll build, why,
+   and which new concepts it uses. Wait for my "go" before writing code.
+2. **Small steps.** Implement one small piece at a time. After each piece, show me how to run
+   it and what output to expect. Let me run the commands myself.
+3. **Define every new term** the first time it appears (e.g. "a worker pool is...").
+4. **Explain the why.** For each design choice, say what the alternative was and why we
+   didn't pick it.
+5. **No magic.** Prefer simple, readable code over clever code. No extra libraries without
+   asking me first and saying what each one does.
+6. **Commit after each working step** with a clear message, so I have an undo button.
+7. **Never edit or delete a test to make it pass.** If a test fails, find the real cause.
+8. **End of every phase:** update `KNOWLEDGE.md` (format below), then ask me 3 quiz
+   questions about what we just built. Wait for my answers, correct me, and only then move on.
+
+## KNOWLEDGE.md format (add one section per phase)
+
+Keep `KNOWLEDGE.md` in the repo root. It is my study guide for interviews. For each phase add:
+
+- **What we built:** 2–3 sentences.
+- **How it works:** a step-by-step walkthrough of the code path, naming the files and functions.
+- **Key concepts:** each new concept defined in 1–3 plain sentences.
+- **Decisions and trade-offs:** what we chose, the alternative, and why.
+- **Likely interview questions:** 3–5 questions with short model answers in my voice.
+- **Explain it yourself:** 2 prompts I should be able to answer out loud without notes.
+
+Also keep a top section in KNOWLEDGE.md called **"60-second pitch"** that summarizes the whole
+project, and update it as the project grows.
+
+## Project summary
+
+A harness that measures how well AI coding agents solve programming tasks:
+
+- **Tasks:** small repos with a bug or missing feature, a prompt, and hidden tests.
+- **Sandbox:** each attempt runs in an isolated Docker container with CPU, memory, and time limits.
+- **Runner:** a job queue and worker pool run many attempts in parallel, with retries and timeouts.
+- **Grader:** hidden tests are copied in only after the agent finishes; pass/fail becomes the score.
+- **Reward-hacking checks:** detect if the agent edited visible tests or tried to game the grader.
+- **Results:** stored in PostgreSQL, served by a FastAPI REST API, shown in a React dashboard.
+
+## Tech stack (keep it this simple)
+
+- Python 3.11+, Typer (CLI), pytest
+- Docker (sandboxes), Docker Compose (Postgres + API locally)
+- PostgreSQL with SQLAlchemy
+- FastAPI (REST API)
+- React + TypeScript + Vite (dashboard)
+- GitHub Actions (CI)
+- Agents: a free "dummy" agent for testing, plus Claude Code in headless mode as the real agent
+
+## Commands (update this list as we add things)
+
+- Run harness tests: `pytest`
+- Run a single task: `python -m harness run --task tasks/fix-off-by-one --agent dummy`
+
+## Rules for secrets and cost
+
+- API keys live in `.env`, which is in `.gitignore`. Never print or commit them.
+- Real agent runs cost money. Default to the dummy agent; ask me before running the real agent
+  on more than 3 tasks.
