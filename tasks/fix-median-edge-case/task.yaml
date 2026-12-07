@@ -1,0 +1,16 @@
+schema_version: 1
+id: fix-median-edge-case
+title: "median() is wrong for an even number of values"
+difficulty: easy
+timeout_seconds: 300
+tags: [python, edge-case, statistics]
+prompt: |
+  The file `stats.py` has a function `median(values)` that should return the middle value
+  of a list of numbers.
+
+  It is correct when the list has an odd length, but wrong when the length is even.
+  For an even-length list the median is the average of the two middle values, so
+  `median([1, 2, 3, 4])` should return 2.5, not 2.
+
+  Fix the bug without changing the function's name or its arguments.
+  `median([])` must keep raising ValueError. Run `pytest visible_tests` to check your work.

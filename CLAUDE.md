@@ -62,8 +62,9 @@ A harness that measures how well AI coding agents solve programming tasks:
 
 ## Commands (update this list as we add things)
 
-- Run harness tests: `pytest`
-- Run a single task: `python -m harness run --task tasks/fix-off-by-one --agent dummy`
+- Set up (once): `python3 -m venv .venv && .venv/bin/python -m pip install -e ".[dev]"`
+- Run harness tests: `.venv/bin/python -m pytest`
+- Run a single task: `python -m harness run --task tasks/fix-off-by-one --agent dummy` (Phase 2)
 
 ## Rules for secrets and cost
 

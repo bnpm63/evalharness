@@ -1,0 +1,25 @@
+[project]
+name = "harness"
+version = "0.1.0"
+description = "An eval harness for AI coding agents: sandboxed tasks, hidden tests, scored results."
+requires-python = ">=3.9"
+dependencies = [
+    "pyyaml>=6.0",   # parse task.yaml
+    "typer>=0.12",   # CLI (added in Phase 2)
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["harness"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Our task folders contain their own test files, which are fixtures, not our test suite.
+norecursedirs = ["tasks", ".venv", ".git"]
+addopts = "-q"

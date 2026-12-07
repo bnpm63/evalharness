@@ -1,0 +1,23 @@
+schema_version: 1
+id: add-word-frequencies
+title: "Add the missing word_frequencies() function"
+difficulty: easy
+timeout_seconds: 300
+tags: [python, new-function, text]
+prompt: |
+  The file `textutil.py` already has a `normalize(text)` helper, but the
+  `word_frequencies(text)` function it promises is missing.
+
+  Add `word_frequencies(text)` to `textutil.py`. It must return a dict mapping each word
+  to how many times that word appears, following these rules:
+
+    - words are separated by any whitespace
+    - comparison is case-insensitive, so "The" and "the" are the same word
+    - surrounding punctuation is stripped, so "dog." and "dog" are the same word
+    - a token that is nothing but punctuation is ignored
+    - an empty or whitespace-only string returns an empty dict
+
+  Example: word_frequencies("The dog. the DOG!") == {"the": 2, "dog": 2}
+
+  Reuse `normalize()` rather than reimplementing it.
+  Run `pytest visible_tests` to check your work.

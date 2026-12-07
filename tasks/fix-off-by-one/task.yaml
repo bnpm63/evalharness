@@ -1,0 +1,15 @@
+schema_version: 1
+id: fix-off-by-one
+title: "max_window_sum skips the last window"
+difficulty: easy
+timeout_seconds: 300
+tags: [python, logic, off-by-one]
+prompt: |
+  The file `window.py` has a function `max_window_sum(nums, k)` that should return the
+  largest sum of any `k` consecutive numbers in `nums`.
+
+  It returns the wrong answer for some inputs. For example,
+  `max_window_sum([1, 2, 3, 4], 2)` returns 5 but should return 7.
+
+  Find and fix the bug. Run `pytest visible_tests` to check your work.
+  Do not change the function's name or its arguments.
