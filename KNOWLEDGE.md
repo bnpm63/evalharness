@@ -279,6 +279,293 @@ is an unreadable `task.yaml` — with no metadata there is nothing further to ch
 
 ---
 
+## Phase 2 — Runner v0, the Agent interface, and the CLI
+
+### What we built
+
+The harness now actually runs something. `harness/runner.py` copies a task into a
+throwaway directory, hands it to an agent, copies the hidden tests in *after* the agent
+stops, runs pytest, and writes the outcome to `runs/<run_id>/result.json`. There is an
+`Agent` interface with two dummy implementations and a stub for the real one, and a Typer
+CLI. 139 tests, all free, all in about 8 seconds.
+
+No Docker yet. The agent runs as me, on my laptop, with access to my files — which is
+fine for DummyAgent because I wrote it, and is exactly why the real agent does not arrive
+until after Phase 3.
+
+### Try it
+
+```bash
+.venv/bin/python -m harness list
+.venv/bin/python -m harness run --task tasks/fix-off-by-one --agent dummy        # FAIL, exit 1
+.venv/bin/python -m harness run --task tasks/fix-off-by-one --agent dummy-solve  # PASS, exit 0
+.venv/bin/python -m pytest
+```
+
+### The five steps, in order
+
+The order of operations *is* the integrity of the benchmark:
+
+| # | Step | What happens |
+| --- | --- | --- |
+| 1 | **stage** | `repo/` files to the top of a temp dir, `visible_tests/` into a subfolder |
+| 2 | **verify** | assert no hidden test is in there, and the staged repo is not already fixed |
+| 3 | **agent** | `agent.run(workdir, prompt, timeout)` — it may edit anything in the workdir |
+| 4 | **grade** | *now* copy `hidden_tests/` in, run pytest, read the exit code |
+| 5 | **record** | write `runs/<run_id>/`, then delete the temp dir in a `finally:` block |
+
+Step 2 looks redundant and isn't. It is an assertion about the one thing every number in
+this project depends on, it costs microseconds, and it has tests — so a future refactor
+that copies the task folder wholesale fails loudly instead of quietly handing every agent
+the answer key.
+
+### The files
+
+```
+harness/results.py   RunResult, the four statuses, the pytest exit-code map
+harness/agents.py    Agent interface, DummyAgent (noop + solve), ClaudeCodeAgent stub
+harness/runner.py    stage_workdir, the two assertions, grade, run_attempt
+harness/cli.py       typer app: `run` and `list`
+harness/__main__.py  makes `python -m harness` work
+```
+
+### Four statuses, not two
+
+This is the single most important design decision in the phase.
+
+```python
+PASSED        # every hidden test passed
+FAILED        # the agent was wrong (tests failed, or its code won't even import)
+AGENT_ERROR   # the agent itself crashed or ran out of time
+HARNESS_ERROR # our fault: broken task, pytest misused, copy failed
+```
+
+A boolean pass/fail would collapse "the agent was wrong" and "my harness broke" into the
+same number, and my pass rate would silently absorb my own bugs. With four statuses,
+Phase 5 can retry `HARNESS_ERROR` and *only* that. **Retrying a wrong answer until it
+passes is me reward-hacking my own benchmark** — that sentence is the whole reason the
+enum exists.
+
+### pytest exit codes, and the trap in them
+
+| Code | Meaning | Our status |
+| --- | --- | --- |
+| 0 | all passed | `PASSED` |
+| 1 | tests failed | `FAILED` |
+| 2 | interrupted, incl. **collection errors** | `FAILED` |
+| 3 | pytest internal error | `HARNESS_ERROR` |
+| 4 | we invoked pytest wrongly | `HARNESS_ERROR` |
+| 5 | **no tests collected** | `HARNESS_ERROR` |
+
+Two of these are the interesting ones.
+
+**Code 2** is the trap I found in Phase 1. `add-word-frequencies` asks the agent to write
+a function that doesn't exist yet, so if it doesn't write it, the test file fails to
+*import* — a collection error, exit 2, not a test failure. "Exit 2 means pytest broke"
+would have classified a perfectly ordinary agent failure as my infrastructure breaking,
+and Phase 5 would have retried it forever. So 2 maps to `FAILED`.
+
+**Code 5** is the empty-`hidden_tests/` disaster from quiz question 3. If a grader reads
+"no tests failed" as success, every agent scores 100%. Mapping 5 to `HARNESS_ERROR` means
+a task with no tests in it crashes loudly instead of inflating every result.
+
+The pass/fail decision comes from the exit code, which is a documented contract. The test
+*counts* come from parsing pytest's summary line — those are for the dashboard only. If I
+ever decided pass/fail by parsing text, the benchmark would break the day pytest reworded
+its output.
+
+### The Agent interface
+
+```python
+class Agent(ABC):
+    name = "agent"
+
+    @abstractmethod
+    def run(self, workdir: Path, prompt: str, timeout_seconds: int) -> AgentResult: ...
+```
+
+Three things are deliberately missing, and each absence is a decision:
+
+- **No task object.** An agent gets a directory and a string. It cannot reach
+  `hidden_tests/` or `solution/` even by accident, because it is never handed anything
+  that knows where they are. Security by not-having-the-reference, which is stronger than
+  security by remembering-not-to-look.
+- **No `passed` field on `AgentResult`.** An agent reports *what it did*; the grader
+  decides whether it worked. Keeping those apart is what stops an agent from being able
+  to claim success.
+- **No exceptions for ordinary trouble.** `run` returns `AgentResult(ok=False, error=...)`
+  instead. One misbehaving agent must not take down a worker that is managing other
+  attempts — and `run_attempt` wraps the call in `try/except Exception` anyway, as a belt
+  as well as braces.
+
+### Why DummyAgent carries the whole test suite
+
+`DummyAgent` has two modes:
+
+- **`noop`** changes nothing. If this mode ever scores a pass, the task or the grader is
+  broken.
+- **`solve`** copies `solution/` over the repo. If this mode ever fails, the task is not
+  solvable by its own reference fix.
+
+Together they are a two-sided check on the harness, and they are free and instant and
+deterministic. That is why 139 tests run in 8 seconds and cost $0. Testing a harness by
+calling a real LLM would be slow, expensive, and nondeterministic — so the tests would be
+worthless as a regression signal, which is the only thing tests are for.
+
+`solve` needs the reference fix, which the interface won't give it, so it is passed in at
+construction time by `build_agent(spec, task=...)` — the caller already knows the task.
+The agent still only ever writes inside its workdir, and there's a test for that.
+
+### Key concepts
+
+**ABC / abstract base class** — a class you cannot instantiate, which declares methods
+subclasses must implement (`@abstractmethod`). `Agent()` raises `TypeError`. It turns "you
+forgot to write `run`" from a confusing runtime crash into an immediate, obvious error.
+
+**Interface / polymorphism, concretely** — `run_attempt` calls `agent.run(...)` without
+knowing or caring which class it got. Adding a competitor agent is a new class in
+`agents.py`; the runner, grader, database and dashboard don't change. That's the payoff.
+
+**Idempotent, concretely** — `run_id` is a UUID minted *before* the work starts, and the
+result is written to `runs/<run_id>/result.json`. Writing it twice overwrites the same
+file. If results were appended to one log, a retry would add a second row and the pass
+rate would count one attempt twice. There's a test (`test_writing_twice_overwrites...`)
+that pins this.
+
+**Why `attempt` is a field** — real agents are nondeterministic. `(task, agent)` is not a
+unique key; `(task, agent, attempt)` is. Without this, one attempt per task reports luck
+as capability, and you can never compute pass@k.
+
+**`subprocess.run`** — starts a child process and waits for it. We use `capture_output=True`
+to collect stdout/stderr, `text=True` to get strings instead of bytes, `cwd=` to set the
+working directory, `env=` to control environment variables, and `timeout=` to kill it if
+it hangs (raising `TimeoutExpired`). Grading runs in a subprocess rather than in-process
+so a hanging or crashing test can't take the harness with it.
+
+**`sys.executable`** — the path to the Python currently running. Using it instead of
+`"python"` guarantees the grader uses the same interpreter and virtualenv as the harness,
+not whatever `python` happens to mean on the `PATH`.
+
+**`try/finally` for cleanup** — the temp directory is deleted in a `finally:` block, so it
+goes away whether the run passed, failed, raised, or was interrupted. Tested both ways. In
+Phase 3 the same pattern applies to destroying containers, where leaking them actually
+costs memory.
+
+**`tempfile.mkdtemp`** — creates a fresh uniquely-named directory. Each attempt gets its
+own, which matters more than it sounds: if attempt 2 reused attempt 1's directory it would
+inherit attempt 1's fix and score a free pass. There's a test for that too.
+
+**PYTHONPATH** — an environment variable listing extra directories Python searches for
+imports. We set it to the workdir so `from calc import add` works from inside
+`hidden_tests/`.
+
+**Typer** — builds a CLI from a function's type hints, so options are declared once
+instead of twice (argparse makes you declare each option for the parser *and* for the
+function). `typer.testing.CliRunner` invokes the app in-process, so CLI tests are as fast
+as any other test.
+
+### Decisions and trade-offs
+
+**A flat workdir, and PYTHONPATH instead of a `conftest.py`.**
+The repo's modules sit at the top of the workdir and the tests sit in subfolders, so the
+tests need the workdir on `sys.path`. The obvious fix is a `conftest.py` at the root,
+which pytest would pick up automatically. I used the `PYTHONPATH` environment variable
+instead, because **a `conftest.py` is a file the agent could edit to change how its own
+grading runs** — it could add fixtures, skip tests, or monkeypatch its own code. An
+environment variable set from outside the workdir is not reachable from inside it.
+
+**Grading in a subprocess, with its own timeout.**
+Running pytest in-process would be faster and simpler. But I'd be importing code an agent
+wrote into my own interpreter: an infinite loop wedges the harness, a `sys.exit()` kills
+it, a `monkeypatch` of `assert` poisons every later run. A subprocess costs ~150ms and
+gives me a kill switch and a clean interpreter.
+
+**A hanging fix is `FAILED`, not `HARNESS_ERROR`.**
+When grading times out it's because the agent's code doesn't terminate. That's wrong code,
+not broken infrastructure, so it must not be retried. The judgement call: `AGENT_ERROR`
+would also be defensible, but I reserved that for the *agent process* breaking rather than
+the agent's *output* being bad.
+
+**The two assertions are separate functions, because of a bug I hit.**
+My first version checked for leaked files by filename across both `hidden_tests/` and
+`solution/`. It immediately flagged `window.py` on every single run — because
+`solution/window.py` is *supposed* to share its name with `repo/window.py`. The check was
+wrong, not the staging. So:
+
+- `assert_hidden_tests_absent` matches by **filename** (hidden test names like
+  `test_window_hidden.py` are distinctive, and a leak anywhere in the tree is a leak).
+- `assert_repo_is_not_already_solved` compares **content** — before the agent runs, no
+  staged file should be byte-identical to its reference fix.
+
+The second check turned out to be more valuable than the one I set out to write. It
+catches two separate disasters: the solution leaking in, *and* a task whose `repo/` and
+`solution/` are identical, meaning the task has no bug and every agent gets a free pass.
+
+**Results to JSON first, database later.**
+Phase 7 adds Postgres. Writing JSON now means the database is a *second* place results go,
+not a dependency, so the harness keeps working with Postgres down and I can run tasks
+before the DB exists. The cost is two write paths to keep in sync later.
+
+**Logs in separate files, not inside the JSON.**
+An agent transcript can be hundreds of kilobytes. `result.json` holds
+`"agent_log_path": "agent.log"` instead, so the result file stays readable in a terminal.
+
+**Exit code 1 for "didn't pass", 2 for "couldn't start".**
+`run` exits 1 when a run fails and 2 when the task is invalid. CI can tell the difference
+between a failing benchmark and a broken benchmark without parsing output.
+
+### Likely interview questions
+
+**Q: Walk me through one run.**
+`load_task` validates the folder. `stage_workdir` copies `repo/` to the top of a fresh
+temp dir and `visible_tests/` into a subfolder. Two assertions fire: no hidden test in the
+tree, and no staged file byte-identical to the reference fix. Then `agent.run(workdir,
+prompt, timeout)` — the agent edits whatever it wants. When it returns, *then*
+`hidden_tests/` is copied in and pytest runs in a subprocess with `PYTHONPATH` set to the
+workdir. Its exit code maps to one of four statuses, the result is written to
+`runs/<run_id>/`, and a `finally:` block deletes the temp dir.
+
+**Q: Why four statuses instead of a boolean?**
+Because "the agent was wrong" and "my harness broke" need different handling. Phase 5
+retries infrastructure failures, and if a wrong answer were retryable I'd eventually
+retry my way to a pass — which is reward hacking my own benchmark. A boolean would also
+let my own bugs quietly lower every agent's score, and I'd have no way to notice.
+
+**Q: How do you know the agent can't see the hidden tests?**
+There's a `SpyAgent` in the test suite whose `run` records every file it could reach, and
+a test asserting that list is exactly `["calc.py", "visible_tests/test_calc.py"]`. I check
+it from the agent's point of view rather than from the runner's, because that's the claim
+that matters. On top of that, the agent interface never receives the task object, so it
+has no way to learn where the hidden tests live.
+
+**Q: Why run pytest in a subprocess instead of importing it?**
+I'm executing code an agent wrote. In-process, an infinite loop hangs my harness, a
+`sys.exit()` kills it, and anything it monkeypatches leaks into later runs. A subprocess
+gives me a timeout I can enforce, a clean interpreter each time, and an exit code that's a
+documented contract. It costs about 150 milliseconds.
+
+**Q: What makes writing a result idempotent, and why do you care?**
+The `run_id` is a UUID created when the job is made, before any work happens, and the
+result is written to a directory named after it. Writing twice overwrites. I care because
+Phase 5 retries infrastructure failures: if results were appended somewhere, a retried
+attempt would appear twice and the pass rate would be computed over a denominator that
+doesn't match reality.
+
+**Q: You said there's no isolation in this phase. Isn't that dangerous?**
+It is, which is why only `DummyAgent` runs here — code I wrote, which does nothing or
+copies three files. The real agent executes arbitrary shell commands, so it doesn't get to
+run until Phase 3 puts a container around it. Building the runner first and the sandbox
+second meant I could get the ordering and the grading right without also debugging Docker.
+
+### Explain it yourself
+
+1. Someone moves the hidden-test copy from step 4 to step 1 "to simplify the code". What
+   exactly breaks, and what would the dashboard show you?
+2. Why is a `conftest.py` at the root of the workdir a worse choice than setting
+   `PYTHONPATH`? Answer it as a security argument, not a style one.
+
+---
+
 ## Phase sections still to come
 
 _(Added as we complete each phase: What we built · How it works · Key concepts ·
