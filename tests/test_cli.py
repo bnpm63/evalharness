@@ -11,6 +11,7 @@ import json
 from typer.testing import CliRunner
 
 from harness.cli import app
+from tests.conftest import needs_docker
 
 runner = CliRunner()
 
@@ -85,3 +86,47 @@ def test_each_attempt_is_numbered_in_its_result_file(tiny_task, runs_root):
     )
 
     assert attempts == [1, 2]
+
+
+# --- sandbox selection ----------------------------------------------------------------
+
+def test_cli_refuses_an_untrusted_agent_in_the_local_sandbox(tiny_task, runs_root):
+    """Forgetting --sandbox docker must be an error, not a very bad afternoon."""
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path),
+                                 "--agent", "claude-code", "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 2
+    assert "refusing to run claude-code in the local sandbox" in result.output
+
+
+def test_cli_reports_which_sandbox_was_used(tiny_task, runs_root):
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "dummy",
+                                 "--runs-root", str(runs_root)])
+
+    assert "sandbox local   (no isolation)" in result.stdout
+    assert "sandbox   local" in result.stdout
+
+
+def test_cli_rejects_an_unknown_sandbox(tiny_task, runs_root):
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "dummy",
+                                 "--sandbox", "vm", "--runs-root", str(runs_root)])
+
+    assert result.exit_code != 0
+
+
+@needs_docker
+def test_cli_runs_a_task_in_docker(tiny_task, runs_root):
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "dummy-solve",
+                                 "--sandbox", "docker", "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 0
+    assert "PASS passed" in result.stdout
+    assert "sandbox docker  mem=512m cpus=1.0 network=off" in result.stdout
+
+
+@needs_docker
+def test_build_image_command():
+    result = runner.invoke(app, ["build-image"])
+
+    assert result.exit_code == 0
+    assert "image ready" in result.stdout

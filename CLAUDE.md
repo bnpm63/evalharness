@@ -68,6 +68,9 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Run a single task: `.venv/bin/python -m harness run --task tasks/fix-off-by-one --agent dummy`
 - Agents available: `dummy` (does nothing), `dummy-solve` (applies the reference fix), `claude-code` (Phase 4)
 - Results land in `runs/<run_id>/` as `result.json`, `agent.log`, `test_output.txt`
+- Build the sandbox image: `.venv/bin/python -m harness build-image`
+- Run inside Docker: add `--sandbox docker` (plus `--memory-mb`, `--cpus`, `--network`)
+- Docker CLI lives at `~/.docker/bin/docker`; the harness finds it even if it is not on PATH
 
 ## Rules for secrets and cost
 

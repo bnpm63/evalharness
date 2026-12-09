@@ -13,6 +13,8 @@ import yaml
 
 from harness.tasks import SCHEMA_VERSION, load_task
 
+from harness.sandbox import LocalSandbox, docker_available
+
 # A deliberately tiny task: add() subtracts instead of adding.
 BUGGY_REPO = {"calc.py": "def add(a, b):\n    return a - b\n"}
 FIXED_REPO = {"calc.py": "def add(a, b):\n    return a + b\n"}
@@ -74,3 +76,27 @@ def tiny_task(task_factory):
 @pytest.fixture
 def runs_root(tmp_path):
     return tmp_path / "runs"
+
+
+# --- sandboxes ------------------------------------------------------------------------
+
+DOCKER_READY = docker_available()
+needs_docker = pytest.mark.skipif(not DOCKER_READY, reason="no running Docker daemon")
+
+
+@pytest.fixture
+def box():
+    """A local sandbox, torn down afterwards. Fast; used by most tests."""
+    with LocalSandbox(label="test") as sandbox:
+        yield sandbox
+
+
+@pytest.fixture(params=["local", pytest.param("docker", marks=needs_docker)])
+def sandbox_kind(request):
+    """Runs the test once per execution environment.
+
+    The point of having one Sandbox interface is that the runner behaves identically in
+    both. Tests that assert that behaviour take this fixture, so the fast path and the
+    safe path cannot drift apart unnoticed.
+    """
+    return request.param

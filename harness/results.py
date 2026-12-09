@@ -88,6 +88,7 @@ class RunResult:
     agent_name: str
     status: str
     attempt: int = 1
+    sandbox: str = "local"   # which execution environment this ran in
     started_at: str = ""
     finished_at: str = ""
     duration_seconds: float = 0.0

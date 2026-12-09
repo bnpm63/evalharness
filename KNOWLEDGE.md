@@ -566,6 +566,287 @@ second meant I could get the ordering and the grading right without also debuggi
 
 ---
 
+## Phase 3 — The Docker sandbox
+
+### What we built
+
+Every attempt now runs inside a throwaway container with limits on memory, CPU and
+processes, no network, a read-only root filesystem, no Linux capabilities and a non-root
+user. The container is destroyed in a `finally` block whatever happens.
+
+The design move that made it work: the execution environment became an **interface** with
+two implementations. `LocalSandbox` is a temp directory and a subprocess — fast, free,
+no isolation. `DockerSandbox` is a container. The runner, the grader and the agents are
+identical in both, so the fast path and the safe path cannot drift apart, and CI can test
+everything except Docker itself without needing Docker.
+
+178 tests. 29 seconds with Docker, 8 without.
+
+### Try it
+
+```bash
+.venv/bin/python -m harness build-image
+.venv/bin/python -m harness run --task tasks/fix-off-by-one --agent dummy-solve --sandbox docker
+.venv/bin/python -m harness run --task tasks/fix-off-by-one --agent claude-code   # refused
+```
+
+### Images vs containers
+
+An **image** is a read-only, layered filesystem template plus defaults — ours has Python
+3.11 and pytest 8.4.2 already installed. A **container** is a running instance of an image
+with its own process list, filesystem view and network namespace. Image is to container
+roughly as class is to object.
+
+The practical consequence is where the time goes. Building the image took 11 seconds and
+247 MB, **once**. Starting a container from it takes about a third of a second. That ratio
+is what makes one-container-per-attempt affordable. If each attempt ran `pip install
+pytest`, every attempt would pay ~10 seconds and need a working network — and the
+benchmark would silently depend on PyPI being up.
+
+The image also pins `pytest==8.4.2`. An unpinned install means a run in March and a run in
+June could be graded by different test runners, so the scores wouldn't be comparable. A
+benchmark whose environment drifts isn't measuring the agent any more.
+
+### Why sandbox at all
+
+The agent runs arbitrary shell commands — that is its *job*, not a risk we might avoid.
+`rm -rf ~`, `curl something | sh`, `cat ~/.ssh/id_rsa`, a fork bomb, an infinite loop. It
+doesn't need to be malicious; an LLM that decides `rm -rf` is the fastest way to a clean
+checkout does the same damage as one that meant it.
+
+So the only safe assumption is: **everything the agent can reach is disposable, and
+everything outside is unreachable.**
+
+### Every `docker` flag, and what it stops
+
+```
+--network none                    no network namespace at all
+--memory 512m --memory-swap 512m  hard memory ceiling, swap disabled
+--cpus 1.0                        one core's worth of CPU time
+--pids-limit 256                  maximum number of processes
+--cap-drop ALL                    remove every Linux capability
+--security-opt no-new-privileges  setuid binaries cannot escalate
+--read-only                       the image's filesystem cannot be written
+--tmpfs /work:size=128m,mode=0777 writable work area, in RAM
+--tmpfs /tmp:size=64m,mode=1777   writable temp, in RAM
+--user 1000:1000                  run as `agent`, never root
+--workdir /work                   commands start where the task is
+```
+
+| Flag | What goes wrong without it |
+| --- | --- |
+| `--network none` | The agent can exfiltrate the task, download tools, or hit my API quota. Phase 4 has to turn this on to reach the API, and making that an *explicit* change rather than a default is the whole point of starting here. |
+| `--memory` | An agent that allocates without bound swaps my laptop to death. With it, the container gets OOM-killed and the host doesn't notice. |
+| `--memory-swap` equal to `--memory` | Without this, the container dodges the memory limit by paging to disk. Equal values disable swap entirely. |
+| `--cpus` | One attempt starves the other workers in Phase 5. |
+| `--pids-limit` | `while :; do :& done` takes the host down. |
+| `--cap-drop ALL` | Even root inside a container has capabilities by default — mounting filesystems, raw sockets, changing ownership. Dropping all of them removes most known escape routes. |
+| `--security-opt no-new-privileges` | Closes a whole family of setuid escalations in one flag. |
+| `--read-only` | **The agent could patch pytest.** It is graded by pytest, so if it can edit pytest's own source it can make every test pass. This flag is the one I'd point at in an interview. |
+| `--user 1000:1000` | Defence in depth. If something does escape, it lands as an unprivileged user. |
+
+### Two things I got wrong, and what they taught me
+
+**1. `docker cp` does not work on a read-only container.**
+
+My first `put_dir` used `docker cp`. The daemon refused: `container rootfs is marked
+read-only`. `--read-only` blocks the *daemon* from writing into the container at all, even
+into a tmpfs mount that is itself writable.
+
+Two ways out: drop `--read-only`, or change the copy. I kept the flag, because being
+unable to patch pytest is worth more than a convenient copy, and piped a tar through
+`docker exec -i … tar -x` instead. The container's own process does the writing, which the
+tmpfs allows.
+
+That turned out to fix a second problem I hadn't hit yet. `docker cp` preserves the host's
+numeric uid — 501 on my Mac — which doesn't exist in the container. The agent would have
+owned none of its own files and couldn't have edited them. And I couldn't fix it with
+`chown` afterwards, because `--cap-drop ALL` removes `CAP_CHOWN`. Extracting via
+`docker exec` runs as uid 1000, so the files come out owned by `agent` for free.
+
+**2. A fork bomb leaves the container unusable — and that was a retry bug.**
+
+I wrote a test asserting that after a fork bomb the container still works, because
+`--pids-limit` should contain it. It doesn't work that way. The limit protects the *host*
+perfectly, but the container is left with no spare process slots, so even the harness
+can't `docker exec` into it any more — starting a process needs a process. The error:
+
+```
+OCI runtime exec failed: ... unable to spawn stage-1: Resource temporarily unavailable
+```
+
+That exits **128**, and my exit-code map said 128 → `HARNESS_ERROR` → **retryable**. So a
+fork-bombing agent would have been retried forever, fork-bombing a fresh container every
+time.
+
+The fix: `ExecResult.sandbox_broken`, set when Docker reports it couldn't start the command
+at all (exit 126/127/128 *plus* a runtime error message — the exit code alone can't tell
+"Docker refused" from "our command exited 128"). `grade()` maps that to `AGENT_ERROR`: the
+agent wrecked its own sandbox, which is its own failure and must never be retried. There
+are now two tests — one that the detector fires on a real fork bomb, and one that it does
+*not* fire when our own command simply exits 128.
+
+### The Sandbox interface
+
+```python
+class Sandbox(ABC):
+    def put_dir(self, host_dir, dest_rel=".")   # copy a directory in
+    def list_files(self)                        # what is in here, relative paths
+    def read_bytes(self, rel_path)              # read one file out
+    def exec(self, argv, timeout_seconds, env)  # run a command, wait, return ExecResult
+    def close(self)                             # destroy it; safe to call twice
+    python_argv                                 # [sys.executable] vs ["python"]
+```
+
+Used as a context manager, so teardown is in a `finally` I can't forget:
+
+```python
+with build_sandbox("docker") as box:
+    box.put_dir(task.repo_dir)
+    box.exec(["python", "-m", "pytest", "hidden_tests"], timeout_seconds=120)
+```
+
+`Agent.run` changed from taking a `workdir` to taking a `sandbox`. That's the important
+part of the refactor: a real agent needs to *run commands*, and those commands must
+execute inside the container. Handing it a sandbox rather than a path means it has no way
+to run anything anywhere else.
+
+### Key concepts
+
+**tmpfs** — a filesystem that lives in RAM. `--tmpfs /work:size=128m` gives a writable
+work area that is size-capped and vanishes with the container, so an agent can't fill the
+disk and nothing survives to contaminate the next attempt.
+
+**Linux capabilities** — root's powers, split into ~40 separately grantable pieces
+(`CAP_NET_RAW`, `CAP_CHOWN`, `CAP_SYS_ADMIN`…). Containers get a reduced set by default;
+`--cap-drop ALL` takes the rest, so root inside the container is root in name only.
+
+**cgroups (control groups)** — the kernel feature that enforces `--memory`, `--cpus` and
+`--pids-limit`. You can see the result from inside: `/sys/fs/cgroup/memory.max` reads
+`536870912` in our container, and there's a test asserting exactly that.
+
+**Namespaces** — the kernel feature behind isolation: separate views of the process table,
+the filesystem, the network, hostnames. `--network none` means "no network namespace
+content at all", which is why `/sys/class/net` has no `eth0` inside.
+
+**OOM killer** — when a cgroup hits its memory limit, the kernel kills a process in it.
+That's why `test_a_memory_hog_is_killed_not_the_host` asserts a non-zero exit rather than
+a specific error: killed-by-kernel or refused-by-allocator are both fine, and neither
+touches my laptop.
+
+**Defence in depth** — stacking independent protections so one failure isn't total. Here:
+non-root *and* no capabilities *and* read-only *and* no network. Any one could have a hole.
+
+**`finally` for teardown, concretely** — with the local sandbox a leak costs a temp
+directory. With Docker it costs a container holding 512 MB until someone notices. `rm
+--force` rather than a polite `stop`, because the container may still be running the
+agent's infinite loop. After 178 tests: `docker ps -a --filter name=harness-` returns zero
+rows, and two tests pin that.
+
+**Skipping vs failing in CI** — the Docker tests use `pytest.mark.skipif(not
+docker_available())`, so the suite passes on a machine without Docker instead of failing
+confusingly. That matters for Phase 9's CI, where the only agent is DummyAgent.
+
+### Decisions and trade-offs
+
+**An interface with two implementations, rather than Docker everywhere.**
+The honest alternative was "always use Docker, delete the local path". It's simpler and
+removes the risk of the two drifting. I kept both because the test suite runs DummyAgent
+hundreds of times, and ~0.3s of container startup each would turn an 8-second suite into
+minutes — and a slow suite is a suite you stop running. The drift risk is handled by a
+`sandbox_kind` fixture that runs the behavioural tests in *both* environments.
+
+**`trusted` on the Agent class, and a CLI guard.**
+`DummyAgent.trusted = True`, `ClaudeCodeAgent.trusted = False`, and the base class
+defaults to `False` so anything new is untrusted until someone says otherwise. The CLI
+refuses to run an untrusted agent in the local sandbox. Without this, forgetting
+`--sandbox docker` silently hands an LLM my home directory. I'd rather have the guard than
+rely on remembering a flag.
+
+**Container per attempt, not a reused container.**
+Reusing one container would save ~0.3s per attempt. It would also let attempt 1's
+leftovers — installed packages, modified files, background processes — change attempt 2's
+result, and nondeterminism in a measurement tool is worse than slowness.
+
+**A long-lived container with `sleep infinity`, driven by `docker exec`.**
+The alternative is `docker run <command>` per step, but the steps have to share a
+filesystem in a specific order: stage, agent, *then* hidden tests. One container I exec
+into keeps that ordering explicit and in one place.
+
+**Timeouts enforced on the host side.**
+`exec` puts the timeout on the `docker exec` process, so the harness never waits forever.
+The command inside may still be running afterwards — which is exactly why `close()` uses
+`rm --force`.
+
+**The image is built on demand, cached.**
+`ensure_image()` runs before every Docker run. `docker image inspect` is a local metadata
+lookup, so the common case is milliseconds, and there's a test asserting the cached call
+takes under 5 seconds. Building per attempt would add ~11s and a network dependency to
+every attempt.
+
+### Likely interview questions
+
+**Q: Explain images versus containers.**
+An image is a read-only layered filesystem template plus defaults — mine has Python 3.11
+and a pinned pytest. A container is a running instance of one, with its own process table,
+filesystem view and network namespace. Class and object is the right analogy. The reason
+it matters for me is cost: the image took 11 seconds to build once, a container starts in
+about a third of a second, and that's what makes a fresh sandbox per attempt affordable
+instead of reusing one and getting contaminated results.
+
+**Q: Why does the agent need a sandbox? Isn't it just writing Python?**
+It's running shell commands it chooses itself — that's the capability I'm measuring. It
+can `rm -rf`, read my SSH keys, install packages, loop forever, or fork until the machine
+dies. None of that requires malice; an agent that decides deleting the repo is the fastest
+path to a clean state does the same damage as one that meant it. So I assume everything
+inside is disposable and everything outside is unreachable.
+
+**Q: Which flag matters most, and why?**
+`--read-only`. The agent is graded by pytest, so if it can write to pytest's own source it
+can make every test pass without fixing anything — the measurement destroys itself. The
+memory and pid limits protect my laptop, which matters, but `--read-only` protects the
+*result*, which is the thing the project exists to produce.
+
+**Q: You dropped all capabilities and run as non-root. Isn't one of those enough?**
+Probably, most days. Defence in depth: container escapes are usually a chain, and each
+independent layer breaks a different link. The concrete payoff was accidental — dropping
+`CAP_CHOWN` is what forced me to get file ownership right at copy time instead of patching
+it afterwards, and the copy-time version is the better design.
+
+**Q: What happens if the harness crashes mid-run?**
+`close()` is in a `finally` block, so the container is force-removed on every path:
+success, failure, exception, or a container still running an infinite loop. I use `rm
+--force` rather than a graceful stop for exactly that last case. A leaked container holds
+its 512 MB until someone notices, which in Phase 5 with eight workers means gigabytes. I
+have two tests on it, and after a full 178-test run `docker ps -a --filter name=harness-`
+is empty.
+
+**Q: A fork bomb — walk me through what the harness does.**
+`--pids-limit 256` stops it; the host is unaffected. But the container is left with no
+free process slots, so my own `docker exec` for grading can't start either — it fails with
+exit 128 and an OCI runtime error. I originally mapped 128 to `harness_error`, which is
+the retryable status, so the harness would have fork-bombed a fresh container forever. Now
+`ExecResult.sandbox_broken` detects "Docker couldn't start the command" by matching the
+runtime message as well as the exit code, and that maps to `agent_error` — the agent
+wrecked its own sandbox, so it's a real failure and never retried.
+
+**Q: Why keep an unsandboxed execution path at all? Isn't that a liability?**
+Speed, and I bounded the liability. The harness's own suite runs DummyAgent hundreds of
+times; container startup would make it minutes instead of seconds, and I'd stop running
+it. The bound is the `trusted` flag — only agents whose code I wrote may run locally, and
+the CLI refuses the rest with a non-zero exit. The two paths are kept honest by a fixture
+that runs the behavioural tests in both.
+
+### Explain it yourself
+
+1. Someone suggests `--network none` is paranoid because the tasks are offline anyway.
+   Phase 4 is about to need the network. Make the argument for starting with it off, in
+   terms of what you'd be able to say about a result later.
+2. Walk through `put_dir` and explain, without looking, why it builds a tar and pipes it
+   through `docker exec` instead of calling `docker cp`. There are two separate reasons.
+
+---
+
 ## Phase sections still to come
 
 _(Added as we complete each phase: What we built · How it works · Key concepts ·

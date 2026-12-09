@@ -4,15 +4,19 @@ One interface, several implementations. The runner never knows which agent it is
 which is the whole point: adding a competitor agent later is a new class in this file, not
 a change to the runner, the grader, the database or the dashboard.
 
-The interface is deliberately narrow -- here is a directory, here is a prompt, here is how
+The interface is deliberately narrow -- here is a sandbox, here is a prompt, here is how
 long you have. An agent gets no access to the task object, so it cannot reach
 `hidden_tests/` or `solution/` even by accident. The only way to score is to change the
-code in the directory it was given.
+code inside the sandbox it was given.
+
+Phase 3 changed `run`'s first argument from a plain directory to a `Sandbox`. The reason
+is that a real agent needs to *run commands* ("pytest visible_tests", "ls", "sed -i"), and
+those commands must execute inside the container, not on my laptop. Handing the agent a
+sandbox instead of a path means the agent cannot run anything anywhere else.
 """
 
 from __future__ import annotations
 
-import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,9 +47,14 @@ class Agent(ABC):
 
     name = "agent"
 
+    # False for anything that runs code we did not write. The CLI refuses to run such an
+    # agent in the local sandbox, so "I forgot --sandbox docker" cannot silently hand an
+    # LLM shell access to my laptop.
+    trusted = False
+
     @abstractmethod
-    def run(self, workdir: Path, prompt: str, timeout_seconds: int) -> AgentResult:
-        """Attempt the task in `workdir`, which the agent may freely edit."""
+    def run(self, sandbox, prompt: str, timeout_seconds: int) -> AgentResult:
+        """Attempt the task inside `sandbox`, whose files the agent may freely edit."""
 
     def __repr__(self):
         return "<{} name={!r}>".format(type(self).__name__, self.name)
@@ -72,6 +81,7 @@ class DummyAgent(Agent):
     """
 
     MODES = ("noop", "solve")
+    trusted = True   # this is code I wrote: it does nothing, or copies known files
 
     def __init__(self, mode="noop", solution_dir=None):
         if mode not in self.MODES:
@@ -82,31 +92,27 @@ class DummyAgent(Agent):
         self.solution_dir = Path(solution_dir) if solution_dir else None
         self.name = "dummy-{}".format(mode)
 
-    def run(self, workdir: Path, prompt: str, timeout_seconds: int) -> AgentResult:
-        workdir = Path(workdir)
-        lines = ["DummyAgent mode={}".format(self.mode), "workdir={}".format(workdir),
+    def run(self, sandbox, prompt: str, timeout_seconds: int) -> AgentResult:
+        lines = ["DummyAgent mode={}".format(self.mode),
+                 "sandbox={} ({})".format(sandbox, sandbox.kind),
                  "prompt ({} chars):".format(len(prompt)), prompt, "---"]
 
         if self.mode == "noop":
             lines.append("Changed nothing, by design.")
             return AgentResult(log="\n".join(lines) + "\n", cost_usd=0.0)
 
-        copied = []
-        for source in sorted(self.solution_dir.rglob("*")):
-            if not source.is_file():
-                continue
-            target = workdir / source.relative_to(self.solution_dir)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-            copied.append(str(target.relative_to(workdir)))
-
-        if not copied:
+        files = [p for p in sorted(self.solution_dir.rglob("*")) if p.is_file()]
+        if not files:
             # An empty solution folder would silently become a noop run, which would look
             # like the agent failed rather than like our fixture is broken.
             return AgentResult(log="\n".join(lines) + "\n", ok=False,
                                error="solution dir {} had no files".format(self.solution_dir))
 
-        lines.append("Applied reference fix: " + ", ".join(copied))
+        # The agent writes through the sandbox, which is the only surface it has. In the
+        # Docker case this streams the files into the container; nothing touches the host.
+        sandbox.put_dir(self.solution_dir)
+        lines.append("Applied reference fix: " + ", ".join(
+            str(f.relative_to(self.solution_dir)) for f in files))
         return AgentResult(log="\n".join(lines) + "\n", cost_usd=0.0)
 
 
@@ -119,12 +125,13 @@ class ClaudeCodeAgent(Agent):
     """
 
     name = "claude-code"
+    trusted = False   # runs an LLM's shell commands: container only
 
     def __init__(self, model=None, max_cost_usd=None):
         self.model = model
         self.max_cost_usd = max_cost_usd
 
-    def run(self, workdir: Path, prompt: str, timeout_seconds: int) -> AgentResult:
+    def run(self, sandbox, prompt: str, timeout_seconds: int) -> AgentResult:
         raise NotImplementedError(
             "ClaudeCodeAgent arrives in Phase 4. Use --agent dummy or --agent dummy-solve for now."
         )

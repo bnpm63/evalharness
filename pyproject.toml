@@ -23,3 +23,4 @@ testpaths = ["tests"]
 # Our task folders contain their own test files, which are fixtures, not our test suite.
 norecursedirs = ["tasks", ".venv", ".git"]
 addopts = "-q"
+markers = ["docker: needs a running Docker daemon"]

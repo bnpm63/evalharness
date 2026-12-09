@@ -11,51 +11,50 @@ def test_agent_cannot_be_instantiated_directly():
         Agent()
 
 
-def test_noop_agent_changes_nothing(tmp_path, tiny_task):
-    (tmp_path / "calc.py").write_text("original\n", encoding="utf-8")
-    before = sorted(p.name for p in tmp_path.iterdir())
+def test_noop_agent_changes_nothing(box, tiny_task):
+    box.put_dir(tiny_task.repo_dir)
+    before = box.list_files()
 
-    result = DummyAgent(mode="noop").run(tmp_path, "fix it", 60)
+    result = DummyAgent(mode="noop").run(box, "fix it", 60)
 
     assert result.ok is True
     assert result.cost_usd == 0.0
-    assert sorted(p.name for p in tmp_path.iterdir()) == before
-    assert (tmp_path / "calc.py").read_text() == "original\n"
+    assert box.list_files() == before
+    assert box.read_bytes("calc.py") == (tiny_task.repo_dir / "calc.py").read_bytes()
 
 
-def test_noop_agent_log_records_the_prompt_it_was_given(tmp_path):
-    result = DummyAgent(mode="noop").run(tmp_path, "fix the off-by-one", 60)
+def test_noop_agent_log_records_the_prompt_it_was_given(box):
+    result = DummyAgent(mode="noop").run(box, "fix the off-by-one", 60)
 
     assert "fix the off-by-one" in result.log
     assert "mode=noop" in result.log
 
 
-def test_solve_agent_copies_the_reference_fix(tmp_path, tiny_task):
-    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+def test_solve_agent_copies_the_reference_fix(box, tiny_task):
+    box.put_dir(tiny_task.repo_dir)
 
-    result = DummyAgent(mode="solve", solution_dir=tiny_task.solution_dir).run(tmp_path, "fix it", 60)
+    result = DummyAgent(mode="solve", solution_dir=tiny_task.solution_dir).run(box, "fix it", 60)
 
     assert result.ok is True
-    assert (tmp_path / "calc.py").read_text() == "def add(a, b):\n    return a + b\n"
+    assert box.read_bytes("calc.py") == b"def add(a, b):\n    return a + b\n"
     assert "calc.py" in result.log
 
 
-def test_solve_agent_only_writes_inside_the_workdir(tmp_path, tiny_task):
-    workdir = tmp_path / "work"
-    workdir.mkdir()
+def test_solve_agent_only_writes_inside_the_sandbox(box, tiny_task, tmp_path):
+    """The sandbox is the agent's only surface; nothing lands beside it."""
     sibling = tmp_path / "calc.py"
 
-    DummyAgent(mode="solve", solution_dir=tiny_task.solution_dir).run(workdir, "fix it", 60)
+    DummyAgent(mode="solve", solution_dir=tiny_task.solution_dir).run(box, "fix it", 60)
 
-    assert (workdir / "calc.py").exists()
+    assert box.list_files() == ["calc.py"]
     assert not sibling.exists()
 
 
-def test_solve_agent_reports_failure_for_an_empty_solution_dir(tmp_path):
+def test_solve_agent_reports_failure_for_an_empty_solution_dir(box, tmp_path):
     empty = tmp_path / "empty-solution"
     empty.mkdir()
 
-    result = DummyAgent(mode="solve", solution_dir=empty).run(tmp_path, "fix it", 60)
+    result = DummyAgent(mode="solve", solution_dir=empty).run(box, "fix it", 60)
 
     # ok=False, not an exception: a broken fixture must look different from a wrong agent.
     assert result.ok is False
@@ -81,11 +80,18 @@ def test_agent_names_distinguish_the_modes():
 
 # --- the real agent, not yet built ----------------------------------------------------
 
-def test_claude_code_agent_is_an_explicit_stub(tmp_path):
+def test_claude_code_agent_is_an_explicit_stub(box):
     with pytest.raises(NotImplementedError) as caught:
-        ClaudeCodeAgent().run(tmp_path, "fix it", 60)
+        ClaudeCodeAgent().run(box, "fix it", 60)
 
     assert "Phase 4" in str(caught.value)
+
+
+def test_dummy_agents_are_trusted_and_real_ones_are_not():
+    """`trusted` is what lets the CLI refuse to run an LLM outside a container."""
+    assert DummyAgent(mode="noop").trusted is True
+    assert ClaudeCodeAgent().trusted is False
+    assert Agent.trusted is False   # the safe default for anything new
 
 
 # --- the factory ----------------------------------------------------------------------
