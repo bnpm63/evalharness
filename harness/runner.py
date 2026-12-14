@@ -209,7 +209,10 @@ def run_attempt(task, agent: Agent, sandbox_kind="local", runs_root=DEFAULT_RUNS
         result.cost_usd = agent_result.cost_usd
 
         if not agent_result.ok:
-            result.status = AGENT_ERROR
+            # An agent that failed because of a bad key or a rate limit tells us nothing
+            # about its ability, so it is a harness error and gets retried. An agent that
+            # crashed or ran out of time is a capability failure and does not.
+            result.status = HARNESS_ERROR if agent_result.infrastructure else AGENT_ERROR
             result.error = agent_result.error or "agent reported failure"
             return _finish(result, started, runs_root)
 

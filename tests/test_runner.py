@@ -418,3 +418,25 @@ def test_real_task_visible_tests_also_fail_before_the_fix(task, box):
     )
 
     assert result.exit_code != 0
+
+
+def test_an_infrastructure_agent_failure_is_a_retryable_harness_error(tiny_task, runs_root):
+    """A bad API key says nothing about the agent, so it must not reach the pass rate."""
+    class RateLimitedAgent(Agent):
+        name = "rate-limited"
+        trusted = True
+
+        def run(self, sandbox, prompt, timeout_seconds):
+            return AgentResult(ok=False, error="rate limited (HTTP 429)", infrastructure=True)
+
+    result = run_attempt(tiny_task, RateLimitedAgent(), runs_root=runs_root)
+
+    assert result.status == HARNESS_ERROR
+    assert result.retryable is True
+
+
+def test_a_capability_agent_failure_stays_an_agent_error(tiny_task, runs_root):
+    result = run_attempt(tiny_task, SadAgent(), runs_root=runs_root)
+
+    assert result.status == AGENT_ERROR
+    assert result.retryable is False

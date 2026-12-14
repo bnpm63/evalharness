@@ -130,3 +130,44 @@ def test_build_image_command():
 
     assert result.exit_code == 0
     assert "image ready" in result.stdout
+
+
+# --- the real agent's guard rails -----------------------------------------------------
+
+def test_cli_sends_the_real_agent_to_the_agent_image(tiny_task, runs_root):
+    """The plain docker image has no claude binary in it, so say so rather than failing
+    inside a container forty seconds later."""
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "claude-code",
+                                 "--sandbox", "docker", "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 2
+    assert "needs the agent image" in result.output
+
+
+def test_cli_stops_without_an_api_key(tiny_task, runs_root, tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "claude-code",
+                                 "--sandbox", "docker-agent", "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 2
+    assert "no ANTHROPIC_API_KEY" in result.output
+
+
+def test_cli_turns_the_network_on_for_a_real_agent_and_says_so(tiny_task, runs_root, tmp_path, monkeypatch):
+    """Turning the network on is a real weakening, so it is announced, never silent."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "claude-code",
+                                 "--sandbox", "docker-agent", "--runs-root", str(runs_root)])
+
+    assert "needs network access to reach the API, turning it on" in result.output
+
+
+def test_dummy_agents_do_not_get_the_network_by_accident(tiny_task, runs_root):
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "dummy",
+                                 "--sandbox", "local", "--runs-root", str(runs_root)])
+
+    assert "network" not in result.stdout.lower()

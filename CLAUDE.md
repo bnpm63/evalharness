@@ -71,6 +71,9 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Build the sandbox image: `.venv/bin/python -m harness build-image`
 - Run inside Docker: add `--sandbox docker` (plus `--memory-mb`, `--cpus`, `--network`)
 - Docker CLI lives at `~/.docker/bin/docker`; the harness finds it even if it is not on PATH
+- Build the agent image: `.venv/bin/python -m harness build-image --image harness-sandbox-agent:0.1`
+- Real agent (costs money, needs `.env`): `--agent claude-code --sandbox docker-agent --max-cost 0.50`
+- Pin a model: `--agent claude-code:claude-sonnet-5-5`
 
 ## Rules for secrets and cost
 

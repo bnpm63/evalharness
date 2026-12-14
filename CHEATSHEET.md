@@ -64,7 +64,7 @@ Step 4's position is the benchmark's integrity. Step 5's teardown is in a `final
 If asked for one: **`--read-only`**. The memory and pid limits protect my laptop;
 `--read-only` protects the number.
 
-## Three bug stories (interviewers like these)
+## Four bug stories (interviewers like these)
 
 **`timeout_seconds: true`.** `bool` subclasses `int` in Python, so `isinstance(True, int)`
 is `True`. That config passes an int check and becomes a **1-second timeout** — every
@@ -81,6 +81,20 @@ container unable to start *any* process — including my grading `docker exec`, 
 128. My map said 128 → `harness_error` → retryable, so the harness would have fork-bombed
 a fresh container forever. Now a refused exec is detected and maps to `agent_error`.
 
+**My auth failure was scored as the agent being wrong.** Ran the real CLI with a
+deliberately invalid key. The harness reported a normal failed run — except the agent never
+ran. The CLI signals errors with an exit code *and* `is_error` in its JSON; I required a
+non-zero exit *and* unparseable output, and the output parsed fine. My bad key would have
+lowered the agent's score with nothing crashing. Now both are checked, and API failures
+(401/429/5xx) are infrastructure: retried, kept out of the pass rate.
+
+## The network trade-off (Phase 4)
+
+The agent needs the API, so real-agent containers get the network back. Still protected:
+filesystem, credentials, grading environment, host resources. No longer protected: anything
+reachable over the network. The real ceiling is a **spending cap on the key**; the key is
+injected at runtime and redacted from logs. At scale: an egress proxy allowing only the API.
+
 ## Vocabulary
 
 **Image** = read-only filesystem template (class). **Container** = running instance
@@ -93,5 +107,5 @@ mode** = one command in, output and an exit code out, no terminal UI.
 
 ## Numbers to remember
 
-247 MB image, built once in 11 s · container starts in ~0.3 s · 178 tests · 8 s without
-Docker, 29 s with · $0 to run the whole suite · zero leaked containers after a full run
+247 MB base image, 863 MB agent image · container starts in ~0.3 s · 230 tests · $0 to
+run the whole suite, including the real-agent path via a stub CLI · zero leaked containers

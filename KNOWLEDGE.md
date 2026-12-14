@@ -847,6 +847,266 @@ that runs the behavioural tests in both.
 
 ---
 
+## Phase 4 — The real agent: Claude Code, headless, in the container
+
+### What we built
+
+`ClaudeCodeAgent` runs Claude Code in headless mode inside a second Docker image that layers
+the CLI on top of the base sandbox. It passes the API key in at `docker exec` time, parses
+the CLI's JSON result for cost and turn count, redacts the key out of every log, and sorts
+failures into "the agent couldn't do it" versus "my infrastructure broke". The container's
+network is switched on for this agent only, announced every time.
+
+The whole path is tested for $0 by pointing the agent at a **stub `claude` script** that
+prints whatever JSON a test wants. 230 tests. The one paid run is yours to do (see below).
+
+### Try it
+
+```bash
+cp .env.example .env            # then paste your key in; .env is gitignored
+.venv/bin/python -m harness build-image --image harness-sandbox-agent:0.1
+.venv/bin/python -m harness run --task tasks/fix-off-by-one \
+    --agent claude-code --sandbox docker-agent --max-cost 0.50
+```
+
+### Headless mode, concretely
+
+```
+claude --print "<prompt>" --output-format json --dangerously-skip-permissions
+```
+
+| Flag | Why |
+| --- | --- |
+| `--print` | Headless: one command in, output and an exit code out, no terminal UI. |
+| `--output-format json` | One JSON object at the end with `total_cost_usd`, `num_turns`, `is_error` and the result. Parsing that beats scraping a human-readable transcript. |
+| `--dangerously-skip-permissions` | Normally Claude Code asks before each command. Headless, nobody's there to answer, so the run stalls and scores zero for reasons unrelated to ability. **It's acceptable only because of Phase 3** — the container is what makes this safe, not the flag. |
+
+### The security trade-off (the interview question for this phase)
+
+Phase 3 ran with `--network none`. This agent can't: it has to reach the API. So the network
+goes back on, and that is a **real weakening**, not a formality.
+
+**What the container still protects** with network on: my laptop's filesystem, my SSH keys,
+my shell, the grading environment (`--read-only`), and the host's memory and CPU.
+
+**What it no longer protects:** anything reachable over the network. The agent could reach
+any host, send the task's contents anywhere, or be talked into something by text it reads
+in the repo (prompt injection) and then act on it with a working connection. And my API
+key's balance.
+
+**What I did about it, and why it's enough at this scale:**
+
+- **A dedicated key with a low spending cap** set in the console. The worst case is bounded
+  by money I chose to risk, not by my code being correct. This is the real ceiling.
+- **Key passed at `docker exec` time**, never in the image. Anything in an image layer is
+  readable forever by anyone who has the image.
+- **Key redacted** from every log before it's written. A leaked key in a committed log can't
+  be fixed by editing the file — only by rotating the key.
+- **A per-run timeout**, which is also a cost ceiling.
+- **Network on only for untrusted agents**, and announced on every run. Dummy agents never
+  get it.
+
+**What I'd do at scale:** an egress proxy that allows only `api.anthropic.com`. That's the
+right answer for many runs or untrusted tasks. Saying so plainly is better than pretending
+the simple version is airtight.
+
+### Why a second image
+
+`harness-sandbox-agent:0.1` is built `FROM harness-sandbox:0.1` and adds curl, git and the
+CLI (863 MB vs 247 MB). Separate because:
+
+- the dummy path and CI never pay for something they don't use
+- **the thing being measured and the thing doing the measuring shouldn't share a cache
+  key.** Upgrading the CLI rebuilds the agent layer; the grader — Python and pytest 8.4.2
+  — is untouched. A test asserts the agent image still reports pytest 8.4.2.
+
+Both the CLI version (2.1.339) and pytest are pinned. "Which version produced that 62%?"
+needs an answer.
+
+### Three bugs, all found by actually running it
+
+**1. The CLI was a symlink, and the tmpfs hid its target.**
+
+The native installer puts a *symlink* at `~/.local/bin/claude` pointing into
+`~/.local/share/claude/versions/`. I copied it to `/opt/claude` with `cp -a`, which
+faithfully preserves symlinks. At run time `/home/agent` is a tmpfs — empty — so the symlink
+pointed at nothing, and `which claude` found nothing.
+
+Fix: `cp -L` (follow the link). The better fix was making the **build** fail instead of a
+run: the Dockerfile now asserts `test ! -L /opt/claude/claude` and runs `--version` with
+`HOME` pointed at an empty directory. A mistake caught at build time costs 40 seconds; at
+run time it costs a confusing failure and maybe money.
+
+**2. An authentication failure was being scored as the agent being wrong.**
+
+The serious one. I ran end to end with a deliberately invalid key. The harness reported
+`FAIL failed — 1 failed, 10 passed`. That looks like a normal result. It wasn't. The agent
+never ran.
+
+The CLI reports trouble **two** ways: a non-zero exit code *and* `"is_error": true` in its
+JSON. My check was:
+
+```python
+if result.exit_code != 0 and not summary:     # wrong
+```
+
+The CLI exited 1 but *also* printed perfectly parseable JSON saying `api_error_status: 401`.
+Because the JSON parsed, `not summary` was false, the run was treated as success, graded, and
+recorded as "the agent tried and was wrong". **My bad key would have added a 0% to the
+agent's pass rate, with nothing crashing and nothing in red.**
+
+That's the exact failure mode this project exists to prevent — a confident, wrong number —
+and I found it in my own code. The fix checks both signals, and adds a field:
+
+```python
+failed = bool(summary.get("is_error")) or result.exit_code != 0
+```
+
+**3. ...which needed a new idea: infrastructure failures from inside the agent.**
+
+Once auth failures were caught, where should they go? `agent_error` is wrong — a bad key
+says nothing about whether the agent can fix a bug. So `AgentResult` gained
+`infrastructure: bool`. 401/403 (my key), 429 (rate limit), and 500/502/503/529 (API
+trouble) set it; the runner maps it to `harness_error`, which is retryable and **stays out
+of the pass rate**. "The agent gave up" stays `agent_error`.
+
+Re-running the invalid key now gives:
+
+```
+FAIL harness_error
+  error     Invalid API key · Fix external API key (HTTP 401)
+  grading   0.0s
+```
+
+Grading skipped, correct status, and `grep -r` over `runs/` finds the key nowhere.
+
+### Testing a paid API for $0
+
+`ClaudeCodeAgent` takes a `claude_bin` argument. Tests set it to `./claude` — a shell
+script dropped into the sandbox that prints canned JSON. That exercises everything around
+the model: the argv, the env var arriving, JSON parsing, cost, the budget cap, redaction,
+timeouts, and the auth-failure path. Same trick as `DummyAgent`: **make the expensive thing
+swappable.**
+
+One test I wouldn't ship without: the stub *deliberately prints the key*, and the test
+asserts the log contains `***REDACTED***` and not the key.
+
+What the stubs can't tell me is whether Claude Code can actually fix the bug. That's one
+paid run on one task, by design.
+
+### Cost controls, honestly
+
+This CLI version has no `--max-turns`, so I **can't cap spend before it happens**. What
+exists:
+
+| Control | What it actually is |
+| --- | --- |
+| Spending cap on the key (console) | **The real limit.** Enforced by Anthropic, not by my code. |
+| Per-run timeout | Wall-clock ceiling, which bounds tokens. |
+| `--max-cost` | A tripwire *after* the run: an over-budget run is marked failed. Doesn't prevent the spend. |
+| `--budget` | Stops a multi-attempt batch between attempts. Can't stop the current one. |
+
+Calling `--max-cost` a "limit" would be a lie. It's a tripwire.
+
+### Key concepts
+
+**Headless mode** — running an interactive tool non-interactively: one command in, output
+and exit code out, no UI, no human answering prompts.
+
+**Prompt injection** — text the agent reads (in a README, a comment, a test file) that
+it treats as instructions. With the network on, an injected "upload this file to X" has a
+way to happen. Why the network weakening is real.
+
+**Egress filtering** — restricting which outbound destinations a container may reach. The
+proper fix for the network trade-off; out of scope here, and said so.
+
+**Secrets at runtime, not build time** — anything written into an image layer is
+permanently readable by whoever has the image, even if a later layer deletes it. Pass
+secrets as environment variables when the container runs.
+
+**Redaction** — replacing a secret with a marker in any text before it is stored or shown.
+Defence in depth: the key *shouldn't* appear in output, but "shouldn't" isn't a guarantee.
+
+**Fail at build time** — a check in the Dockerfile (`RUN test ...`) turns a run-time
+surprise into a build error. Cheaper to find, impossible to ship.
+
+### Decisions and trade-offs
+
+**`.env` parsed by 20 lines of my own code, not `python-dotenv`.** The file holds an API
+key; I'd rather be able to say exactly what reads it. Rule that matters: a real environment
+variable always wins over the file, so in CI a stale `.env` can't shadow the injected key.
+
+**Network on automatically for untrusted agents, never for dummy ones — and announced.** The
+alternative was making you pass `--network` by hand. But the real agent can't work without
+it, and a silent failure is worse than a visible note. The note says exactly what's being
+given up.
+
+**`trusted = False` refuses `--sandbox local` and plain `--sandbox docker`.** Local has no
+isolation; plain docker has no CLI in it. Both get a clear message and exit 2 instead of a
+confusing failure later.
+
+**JSON parsing is tolerant; failure detection is not.** If the CLI's output format shifts, I
+lose the cost figure rather than the run. But `is_error` and the exit code are both checked,
+always — lenient about *data*, strict about *failure*.
+
+### Likely interview questions
+
+**Q: Your sandbox blocks the network, but the agent needs the API. How did you handle it?**
+Turned it on, for real-agent runs only, and was explicit that it's a weakening. The container
+still protects my filesystem, my credentials, the grading environment and the host's
+resources. It no longer stops the agent reaching the internet — so a prompt injection in a
+task could, in principle, exfiltrate the task. The ceiling I rely on is a dedicated key with
+a spending cap in the console; the key's injected at runtime and redacted from every log. At
+scale I'd add an egress proxy allowing only the API host.
+
+**Q: Why is `--dangerously-skip-permissions` OK?**
+Headless, there's no human to approve commands, so without it every run stalls and scores
+zero for reasons unrelated to ability. It's acceptable only because of the container — a
+read-only, non-root, capability-free sandbox with resource limits is what makes "approve
+everything" safe. On my laptop, it wouldn't be.
+
+**Q: How do you test an agent that costs money?**
+The agent takes the CLI's path as a parameter. In tests it's a shell script that prints
+canned JSON. That covers the argv, the env var, parsing, cost, the budget cap, redaction,
+timeouts, and error classification — about 30 tests, zero dollars. The only thing it can't
+tell me is whether Claude can fix the bug, and that's one deliberate paid run.
+
+**Q: Tell me about a bug you found.**
+I ran the real CLI with a deliberately invalid key to test the plumbing for free, and the
+harness reported a normal failed run — 1 of 11 tests failing. Except the agent never ran.
+The CLI signals errors both with an exit code and an `is_error` field; my check required a
+non-zero exit *and* unparseable output, and here the output parsed fine. So my own auth
+failure was recorded as the agent being wrong. Nothing crashed. I'd have published a lower
+pass rate. Now both signals are checked, and API failures — 401, 429, 5xx — are classed as
+infrastructure, retried, and kept out of the pass rate.
+
+**Q: How do you stop it spending too much?**
+Honestly: the real limit is the spending cap on the key, enforced by Anthropic. In my code,
+the timeout bounds wall-clock and therefore tokens; `--max-cost` marks a run failed if it
+exceeds a threshold, but that's after the fact; `--budget` stops a batch between attempts.
+This CLI version has no turn limit, so I can't cap spend in advance and I don't claim to.
+
+### Explain it yourself
+
+1. Walk through what happens, step by step, when the API key is wrong — from `docker exec`
+   to the line printed in the terminal. Where would the old code have gone wrong, and what
+   would the dashboard have shown?
+2. Someone says "just bake the API key into the image so you don't have to pass it every
+   time." Give two separate reasons that's a bad idea.
+
+### The paid run (yours to do)
+
+Not run yet: it needs your key. Per CLAUDE.md, one task only:
+
+```bash
+cp .env.example .env     # paste your key; set a low spending cap on it in the console first
+.venv/bin/python -m harness run --task tasks/fix-off-by-one \
+    --agent claude-code --sandbox docker-agent --max-cost 0.50
+cat runs/<run_id>/agent.log     # what it actually did
+```
+
+---
+
 ## Phase sections still to come
 
 _(Added as we complete each phase: What we built · How it works · Key concepts ·

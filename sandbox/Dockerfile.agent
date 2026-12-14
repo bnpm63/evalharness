@@ -1,0 +1,55 @@
+# The agent image: the base sandbox plus the Claude Code CLI.
+#
+# Kept as a separate image, layered on the base, for two reasons. The base stays small and
+# builds with no network beyond PyPI, so the dummy-agent path and CI do not pay for
+# something they never use. And when this image changes -- a new CLI version -- the base
+# image, and therefore the grading environment, does not. The thing being measured and the
+# thing doing the measuring should not share a cache key.
+
+FROM harness-sandbox:0.1
+
+USER root
+
+# curl to fetch the installer; git because coding agents expect a repo to exist.
+# --no-install-recommends keeps this to what we asked for, and the apt lists are deleted
+# in the same layer so they do not sit in the image forever.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+
+USER agent
+
+# The native installer puts a self-contained binary in ~/.local/bin -- no Node, no npm, no
+# global install. Pinned to a version on purpose: the agent is the thing under test, and
+# "which version did that 62% come from" has to have an answer.
+ARG CLAUDE_VERSION=2.1.339
+RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_VERSION}"
+
+# /home/agent is a tmpfs at run time, which hides anything installed into it, so the binary
+# is copied somewhere the image actually keeps.
+#
+# `cp -L`, not `cp -a`. The installer leaves a *symlink* at ~/.local/bin/claude pointing
+# into ~/.local/share/claude/versions/, and -a faithfully preserves the symlink -- which
+# then dangles at run time, because its target is underneath the tmpfs. -L follows it and
+# copies the real binary. This cost me a build: `which claude` simply found nothing.
+USER root
+RUN mkdir -p /opt/claude \
+ && cp -L /home/agent/.local/bin/claude /opt/claude/claude \
+ && chmod 0755 /opt/claude/claude \
+ # Fail the BUILD, not a run forty seconds in. The first check is the symlink trap above;
+ # the second proves the binary is self-contained by running it with HOME pointed at an
+ # empty directory, which is what the tmpfs makes it at run time.
+ && test ! -L /opt/claude/claude \
+ && HOME=/tmp/empty-home /opt/claude/claude --version
+USER agent
+
+ENV PATH="/opt/claude:${PATH}"
+
+# Git needs an identity before it will commit, and an agent that tries to commit and hits
+# a confusing error wastes its turns on our setup rather than on the task.
+ENV GIT_AUTHOR_NAME=agent \
+    GIT_AUTHOR_EMAIL=agent@localhost \
+    GIT_COMMITTER_NAME=agent \
+    GIT_COMMITTER_EMAIL=agent@localhost
+
+WORKDIR /work

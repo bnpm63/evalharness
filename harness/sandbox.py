@@ -41,8 +41,16 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_IMAGE = "harness-sandbox:0.1"
+DEFAULT_IMAGE = "harness-sandbox:0.1"          # python + pytest, no network tools
+AGENT_IMAGE = "harness-sandbox-agent:0.1"     # the above plus the Claude Code CLI
 DOCKERFILE_DIR = Path(__file__).resolve().parents[1] / "sandbox"
+
+# Which Dockerfile builds which tag, and what it is built on top of. The agent image
+# layers on the base, so asking for it builds both in the right order.
+IMAGE_RECIPES = {
+    DEFAULT_IMAGE: {"dockerfile": "Dockerfile", "base": None},
+    AGENT_IMAGE: {"dockerfile": "Dockerfile.agent", "base": DEFAULT_IMAGE},
+}
 WORKDIR = "/work"
 SANDBOX_UID = 1000   # must match the `agent` user in sandbox/Dockerfile
 SANDBOX_GID = 1000
@@ -120,6 +128,15 @@ class Sandbox(ABC):
     def python_argv(self) -> list:
         """How to invoke Python in this sandbox."""
         return ["python"]
+
+    @property
+    def has_network(self) -> bool:
+        """Whether code inside can reach the internet.
+
+        Agents that need an API check this and refuse rather than producing a confusing
+        connection error forty seconds in.
+        """
+        return True
 
     def __enter__(self):
         return self
@@ -202,6 +219,10 @@ class LocalSandbox(Sandbox):
         if not self._closed:
             shutil.rmtree(self.path, ignore_errors=True)
             self._closed = True
+
+    @property
+    def has_network(self) -> bool:
+        return True   # it is my laptop; of course it does
 
     def __repr__(self):
         return "<LocalSandbox {}>".format(self.path)
@@ -403,6 +424,10 @@ class DockerSandbox(Sandbox):
                                              completed.stdout + completed.stderr),
         )
 
+    @property
+    def has_network(self) -> bool:
+        return self.limits.network
+
     def _run_docker(self, argv, what) -> str:
         completed = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         if completed.returncode != 0:
@@ -448,13 +473,18 @@ def docker_available() -> bool:
 
 
 def ensure_image(image=DEFAULT_IMAGE, dockerfile_dir=DOCKERFILE_DIR, rebuild=False) -> str:
-    """Build the sandbox image if it is not already here.
+    """Build an image if it is not already here, building whatever it is based on first.
 
     Cheap to call before every run: `docker image inspect` is a local metadata lookup, so
-    the common case costs milliseconds. Building per attempt instead would add ~10s and a
-    network dependency to every single attempt.
+    the common case costs milliseconds. Building per attempt instead would add minutes and
+    a network dependency to every single attempt.
     """
     binary = docker_binary()
+    recipe = IMAGE_RECIPES.get(image)
+    if recipe is None:
+        raise SandboxError("no recipe for image {!r}; known: {}".format(
+            image, ", ".join(sorted(IMAGE_RECIPES))))
+
     if not rebuild:
         present = subprocess.run(
             [binary, "image", "inspect", image], capture_output=True, text=True,
@@ -462,9 +492,13 @@ def ensure_image(image=DEFAULT_IMAGE, dockerfile_dir=DOCKERFILE_DIR, rebuild=Fal
         if present.returncode == 0:
             return image
 
+    if recipe["base"]:
+        ensure_image(recipe["base"], dockerfile_dir=dockerfile_dir, rebuild=rebuild)
+
     built = subprocess.run(
-        [binary, "build", "-t", image, str(dockerfile_dir)],
-        capture_output=True, text=True, timeout=900,
+        [binary, "build", "-t", image, "-f",
+         str(Path(dockerfile_dir) / recipe["dockerfile"]), str(dockerfile_dir)],
+        capture_output=True, text=True, timeout=1800,
     )
     if built.returncode != 0:
         raise SandboxError("could not build {}:\n{}".format(image, built.stderr[-2000:]))
@@ -478,7 +512,11 @@ def build_sandbox(kind="local", label="run", image=DEFAULT_IMAGE, limits=None) -
     if kind == "docker":
         ensure_image(image)
         return DockerSandbox(image=image, limits=limits, label=label)
-    raise ValueError("unknown sandbox {!r}. Available: local, docker".format(kind))
+    if kind == "docker-agent":
+        ensure_image(AGENT_IMAGE)
+        return DockerSandbox(image=AGENT_IMAGE, limits=limits, label=label)
+    raise ValueError(
+        "unknown sandbox {!r}. Available: local, docker, docker-agent".format(kind))
 
 
 def _tar_bytes(host_dir, dest_rel, uid, gid) -> bytes:

@@ -355,3 +355,35 @@ def test_a_missing_image_is_a_clear_error():
         DockerSandbox(image="harness-sandbox:does-not-exist", label="missing")
 
     assert "failed to create container" in str(caught.value)
+
+
+# --- the agent image ------------------------------------------------------------------
+
+@needs_docker
+def test_agent_image_has_a_working_claude_under_full_lockdown():
+    """Read-only root, tmpfs over /home/agent, non-root, no network.
+
+    This is the test that would have caught the symlink bug: the installer leaves
+    ~/.local/bin/claude as a symlink into ~/.local/share, and the tmpfs over /home/agent
+    hides the target at run time. `which claude` simply found nothing.
+    """
+    from harness.sandbox import AGENT_IMAGE
+
+    ensure_image(AGENT_IMAGE)
+    with DockerSandbox(image=AGENT_IMAGE, label="agent-image") as sandbox:
+        version = sandbox.exec(["claude", "--version"], timeout_seconds=60)
+        git = sandbox.exec(["git", "--version"], timeout_seconds=30)
+        pytest_version = sandbox.exec(["python", "-m", "pytest", "--version"], timeout_seconds=30)
+
+    assert version.exit_code == 0, version.output
+    assert "Claude Code" in version.stdout
+    assert git.exit_code == 0
+    assert "8.4.2" in pytest_version.stdout   # the grader is unchanged by the agent layer
+
+
+@needs_docker
+def test_agent_image_is_built_on_the_base_image():
+    """The thing doing the measuring must not change when the thing measured does."""
+    from harness.sandbox import AGENT_IMAGE, IMAGE_RECIPES
+
+    assert IMAGE_RECIPES[AGENT_IMAGE]["base"] == DEFAULT_IMAGE

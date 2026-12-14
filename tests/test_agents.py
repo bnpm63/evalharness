@@ -78,14 +78,10 @@ def test_agent_names_distinguish_the_modes():
     assert DummyAgent(mode="solve", solution_dir=".").name == "dummy-solve"
 
 
-# --- the real agent, not yet built ----------------------------------------------------
-
-def test_claude_code_agent_is_an_explicit_stub(box):
-    with pytest.raises(NotImplementedError) as caught:
-        ClaudeCodeAgent().run(box, "fix it", 60)
-
-    assert "Phase 4" in str(caught.value)
-
+# --- the real agent -------------------------------------------------------------------
+# Phase 4 replaced the stub. Its behaviour lives in tests/test_claude_agent.py, which
+# drives the whole path against a stub CLI for $0. What belongs here is the one property
+# the rest of the harness depends on: it is not trusted outside a container.
 
 def test_dummy_agents_are_trusted_and_real_ones_are_not():
     """`trusted` is what lets the CLI refuse to run an LLM outside a container."""
