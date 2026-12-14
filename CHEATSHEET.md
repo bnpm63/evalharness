@@ -1,0 +1,97 @@
+# Cheat sheet — skim this before an interview
+
+Long version: `KNOWLEDGE.md`. This is the one page.
+
+## The pitch (30 seconds)
+
+A harness that measures how well AI coding agents fix real bugs. Each task is a small
+Python repo with a defect, a prompt, and **hidden tests the agent never sees**. The
+harness stages the repo in an isolated Docker container, lets the agent edit and run
+whatever it wants, then — only after the agent stops — copies the hidden tests in and
+runs pytest. Pass or fail is the score. Results go to Postgres, a FastAPI API, and a React
+dashboard.
+
+> **Closing line:** measuring an agent is mostly a systems problem, not an AI problem. The
+> hard parts were isolation, cleanup, idempotency, and not fooling myself.
+
+## The five steps of a run
+
+```
+1. stage    repo/ + visible_tests/ into a fresh sandbox
+2. verify   no hidden test reachable; staged repo != reference fix
+3. agent    agent edits and runs whatever it likes
+4. grade    NOW copy hidden_tests/ in, run pytest
+5. record   write runs/<run_id>/result.json, destroy the sandbox
+```
+
+Step 4's position is the benchmark's integrity. Step 5's teardown is in a `finally`.
+
+## Nine decisions, nine sentences
+
+1. **Hidden tests arrive after the agent stops.** Reading them → a fake pass; writing them
+   → no signal at all.
+2. **Four statuses, not a boolean** (`passed` / `failed` / `agent_error` / `harness_error`).
+   Only `harness_error` is retried — retrying a wrong answer until it passes is reward
+   hacking my own benchmark.
+3. **Pass/fail comes from pytest's exit code**, never from parsing text. Exit 2 is a
+   collection error (the agent's fault); exit 5 is *no tests collected* and must never
+   read as success.
+4. **`run_id` is minted before the work**, so `runs/<run_id>/result.json` is a path that
+   overwrites — a retry stays one row.
+5. **`PYTHONPATH`, not a root `conftest.py`** — a `conftest.py` is a file the agent could
+   edit to change how its own grading runs.
+6. **Grading runs in a subprocess** — an infinite loop in the agent's fix must not wedge
+   the harness.
+7. **One throwaway container per attempt** — the agent runs arbitrary shell commands by
+   design, so everything inside is disposable and everything outside unreachable.
+8. **Execution is an interface** (`LocalSandbox` fast/unsafe, `DockerSandbox` safe) with a
+   fixture that runs the key tests in both, so they cannot drift.
+9. **`DummyAgent` carries the test suite** — free, instant, deterministic, so 178 tests
+   cost $0 and run in seconds.
+
+## Docker flags, ranked by what they protect
+
+| Flag | Stops |
+| --- | --- |
+| `--read-only` | **The agent patching pytest to make every test pass.** Protects the *result*. |
+| `--network none` | Exfiltration, downloads, burning my API quota. Phase 4 turns it on deliberately. |
+| `--memory 512m` + `--memory-swap 512m` | Swapping my laptop to death. The second flag disables swap, so the limit can't be dodged. |
+| `--pids-limit 256` | A fork bomb taking down the host. |
+| `--cap-drop ALL` | Mounting, raw sockets, chown — root in name only. |
+| `--security-opt no-new-privileges` | A whole family of setuid escalations. |
+| `--user 1000:1000` | Landing as root if something escapes. |
+
+If asked for one: **`--read-only`**. The memory and pid limits protect my laptop;
+`--read-only` protects the number.
+
+## Three bug stories (interviewers like these)
+
+**`timeout_seconds: true`.** `bool` subclasses `int` in Python, so `isinstance(True, int)`
+is `True`. That config passes an int check and becomes a **1-second timeout** — every
+agent fails instantly, no error anywhere. Silent wrong numbers are the worst failure mode
+in a measurement tool.
+
+**`docker cp` fails on a `--read-only` container.** Kept the flag, changed the copy: a tar
+piped through `docker exec`, so the container writes its own files. That also fixed a
+problem I hadn't hit — `docker cp` keeps the host uid (501), which doesn't exist in the
+container, and `--cap-drop ALL` removes `CAP_CHOWN` so I couldn't fix it afterwards.
+
+**A fork bomb was a retry bug.** `--pids-limit` protects the host, but leaves the
+container unable to start *any* process — including my grading `docker exec`, which exits
+128. My map said 128 → `harness_error` → retryable, so the harness would have fork-bombed
+a fresh container forever. Now a refused exec is detected and maps to `agent_error`.
+
+## Vocabulary
+
+**Image** = read-only filesystem template (class). **Container** = running instance
+(object). **cgroups** = kernel feature enforcing memory/CPU/pid limits — visible inside at
+`/sys/fs/cgroup/memory.max`. **Namespaces** = separate views of processes, filesystem,
+network. **Capabilities** = root's powers split into ~40 grantable pieces. **tmpfs** =
+filesystem in RAM. **Idempotent** = safe to do twice. **pass@k** = chance at least one of
+k attempts succeeds; agents are nondeterministic, so one attempt measures luck. **Headless
+mode** = one command in, output and an exit code out, no terminal UI.
+
+## Numbers to remember
+
+247 MB image, built once in 11 s · container starts in ~0.3 s · 178 tests · 8 s without
+Docker, 29 s with · $0 to run the whole suite · zero leaked containers after a full run
