@@ -161,7 +161,8 @@ def grade(task, sandbox, timeout_seconds=GRADE_TIMEOUT_SECONDS):
 
 
 def run_attempt(task, agent: Agent, sandbox_kind="local", runs_root=DEFAULT_RUNS_ROOT,
-                attempt=1, run_id=None, limits=None, grade_timeout=GRADE_TIMEOUT_SECONDS) -> RunResult:
+                attempt=1, run_id=None, limits=None, grade_timeout=GRADE_TIMEOUT_SECONDS,
+                batch_id=None, retries=0) -> RunResult:
     """Run one attempt end to end and return its result.
 
     `run_id` is accepted rather than always generated so Phase 5 can mint it when the job
@@ -177,6 +178,8 @@ def run_attempt(task, agent: Agent, sandbox_kind="local", runs_root=DEFAULT_RUNS
         status=HARNESS_ERROR,
         attempt=attempt,
         sandbox=sandbox_kind,
+        batch_id=batch_id,
+        retries=retries,
         started_at=_utc_now(),
     )
 

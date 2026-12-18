@@ -16,7 +16,19 @@ from pathlib import Path
 
 import typer
 
+import threading
+from typing import List, Optional
+
 from harness.agents import build_agent
+from harness.parallel import (
+    BatchConfig,
+    finished_run_ids,
+    load_manifest,
+    plan_jobs,
+    run_batch,
+    summarize,
+    write_manifest,
+)
 from harness.runner import DEFAULT_RUNS_ROOT, run_attempt
 from harness.env import get_secret
 from harness.sandbox import (
@@ -26,6 +38,7 @@ from harness.sandbox import (
     SandboxError,
     docker_available,
     ensure_image,
+    remove_leftover_containers,
 )
 from harness.tasks import TaskValidationError, load_all_tasks, load_task
 
@@ -90,6 +103,174 @@ def run(
     # A non-zero exit code means "something I ran did not pass", which is what makes this
     # command usable from CI and from a shell script without parsing our output.
     raise typer.Exit(code=1 if failures else 0)
+
+
+@app.command()
+def batch(
+    tasks_dir: Path = typer.Option(Path("tasks"), "--tasks-dir", help="Run every task in this folder."),
+    only: Optional[List[str]] = typer.Option(None, "--task", help="Only these task ids (repeatable)."),
+    agent: str = typer.Option("dummy", "--agent", help="dummy | dummy-solve | claude-code[:model]"),
+    attempts: int = typer.Option(1, "--attempts", min=1, help="Attempts per task (for pass@k)."),
+    workers: int = typer.Option(2, "--workers", min=1, help="How many attempts run at once."),
+    sandbox: str = typer.Option("local", "--sandbox", help="local | docker | docker-agent"),
+    max_retries: int = typer.Option(2, "--max-retries", min=0, help="Retries for harness errors only."),
+    timeout: int = typer.Option(None, "--timeout", min=1, help="Cap every task's timeout (seconds)."),
+    memory_mb: int = typer.Option(512, "--memory-mb", help="Container memory ceiling, per worker."),
+    cpus: float = typer.Option(1.0, "--cpus", help="Container CPU quota, per worker."),
+    network: bool = typer.Option(False, "--network/--no-network", help="Container network access."),
+    max_cost: float = typer.Option(None, "--max-cost", help="Flag a single run over this (USD)."),
+    budget: float = typer.Option(None, "--budget", help="Stop taking new jobs once total cost reaches this."),
+    resume: str = typer.Option(None, "--resume", help="Finish an earlier batch by its id."),
+    runs_root: Path = typer.Option(DEFAULT_RUNS_ROOT, "--runs-root", help="Where to write results."),
+):
+    """Run many attempts in parallel, with retries for infrastructure failures only."""
+    config = BatchConfig(
+        workers=workers, sandbox_kind=sandbox, runs_root=runs_root, max_retries=max_retries,
+        timeout_seconds=timeout, max_cost_usd=max_cost, budget_usd=budget,
+    )
+
+    if resume:
+        try:
+            jobs, manifest = load_manifest(resume, runs_root)
+        except FileNotFoundError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2)
+        batch_id = resume
+        config.sandbox_kind = sandbox = manifest["sandbox"]
+        skip = finished_run_ids(jobs, runs_root)
+        typer.echo("resuming batch {}: {} of {} jobs already finished".format(
+            batch_id, len(skip), len(jobs)))
+    else:
+        try:
+            tasks = load_all_tasks(tasks_dir)
+        except TaskValidationError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2)
+        if only:
+            wanted = set(only)
+            unknown = wanted - set(t.id for t in tasks)
+            if unknown:
+                typer.echo("unknown task id(s): {}".format(", ".join(sorted(unknown))), err=True)
+                raise typer.Exit(code=2)
+            tasks = [t for t in tasks if t.id in wanted]
+        jobs = plan_jobs(tasks, agent, attempts)
+        batch_id = None
+        skip = set()
+
+    # Same guard rails as `run`, checked once against a sample agent before any work.
+    sample = build_agent(jobs[0].agent_spec, task=jobs[0].task) if jobs else None
+    if sample is not None:
+        _check_sandbox_is_safe_enough(sample, sandbox)
+        network = _resolve_network(sample, network)
+        _warn_about_money(sample, len(jobs) - len(skip))
+    config.limits = Limits(memory_mb=memory_mb, cpus=cpus, network=network)
+
+    if not resume:
+        import uuid
+        batch_id = uuid.uuid4().hex[:12]
+        write_manifest(batch_id, jobs, config, runs_root)
+
+    typer.echo("batch   {}  ({} jobs, {} worker(s), sandbox {}, retries {})".format(
+        batch_id, len(jobs) - len(skip), workers, sandbox, max_retries))
+    if sandbox.startswith("docker"):
+        typer.echo("memory  up to {} MB at once ({} x {}m)".format(workers * memory_mb, workers, memory_mb))
+    typer.echo("")
+
+    print_lock = threading.Lock()
+    counter = {"done": 0}
+    total = len(jobs) - len(skip)
+
+    def on_result(result):
+        # Called from worker threads. typer.echo is not atomic across threads, so lines
+        # from two workers could interleave mid-line without this lock.
+        with print_lock:
+            counter["done"] += 1
+            retry_note = "  (after {} retr{})".format(
+                result.retries, "y" if result.retries == 1 else "ies") if result.retries else ""
+            typer.echo("[{:>3}/{}] {:<5} {:<14} {:<24} attempt {}{}".format(
+                counter["done"], total, "PASS" if result.passed else "FAIL",
+                result.status, result.task_id, result.attempt, retry_note))
+
+    outcome = run_batch(jobs, config, batch_id=batch_id, on_result=on_result, skip_run_ids=skip)
+
+    # The summary is built from what is on disk for EVERY planned job, not just the ones
+    # this invocation ran, so a resumed batch reports the whole batch.
+    from harness.results import RunResult  # noqa: F401  (documents the type being read)
+    all_results = _read_results(jobs, runs_root)
+    summary = summarize(all_results)
+    _print_summary(summary, outcome)
+
+    if outcome.stopped_reason:
+        typer.echo("\nstopped early: {}. Finish it with:\n  python -m harness batch --resume {}".format(
+            outcome.stopped_reason, batch_id))
+    raise typer.Exit(code=batch_exit_code(summary, outcome))
+
+
+# Exit codes for `batch`, so scripts and CI can tell these apart without parsing output.
+EXIT_ALL_PASSED = 0
+EXIT_SOME_FAILED = 1
+EXIT_INCOMPLETE = 3       # stopped by --budget: resume to finish
+EXIT_INTERRUPTED = 130    # Ctrl-C; 128 + SIGINT(2) is the shell convention
+
+
+def batch_exit_code(summary, outcome) -> int:
+    """0 only if the WHOLE planned batch ran and passed.
+
+    The first version returned 0 for an interrupted batch whose finished jobs had all
+    passed -- six of eighteen jobs, exit 0. A CI job or a script would have read that as
+    "done, everything passed". An incomplete batch must never look like a complete one.
+    """
+    if outcome.stopped_reason == "interrupted":
+        return EXIT_INTERRUPTED
+    if outcome.stopped_reason:
+        return EXIT_INCOMPLETE
+    if summary["measured"] and summary["passed"] == summary["measured"] and not summary["harness_errors"]:
+        return EXIT_ALL_PASSED
+    return EXIT_SOME_FAILED
+
+
+@app.command()
+def cleanup():
+    """Remove containers left behind by a harness that was killed hard.
+
+    Ctrl-C is handled cleanly. This is for kill -9, a crash, or a closed laptop lid --
+    anything that skips the program's finally blocks. Do not run it during a batch.
+    """
+    if not docker_available():
+        typer.echo("docker is not running; nothing to clean up.")
+        return
+    removed = remove_leftover_containers()
+    typer.echo("removed {} leftover container(s)".format(removed))
+
+
+def _read_results(jobs, runs_root) -> list:
+    import json as _json
+    from harness.results import RunResult
+
+    results = []
+    for job in jobs:
+        path = Path(runs_root) / job.run_id / "result.json"
+        if not path.is_file():
+            continue
+        data = _json.loads(path.read_text(encoding="utf-8"))
+        fields = {k: v for k, v in data.items() if k in RunResult.__dataclass_fields__}
+        results.append(RunResult(**fields))
+    return results
+
+
+def _print_summary(summary, outcome) -> None:
+    typer.echo("")
+    typer.echo("{:<24} {:>8} {:>9} {:>8}".format("task", "passed", "measured", "rate"))
+    for task_id, row in summary["tasks"].items():
+        rate = "-" if row["pass_rate"] is None else "{:.0%}".format(row["pass_rate"])
+        typer.echo("{:<24} {:>8} {:>9} {:>8}".format(task_id, row["passed"], row["measured"], rate))
+    overall = "-" if summary["pass_rate"] is None else "{:.0%}".format(summary["pass_rate"])
+    typer.echo("{:<24} {:>8} {:>9} {:>8}".format("overall", summary["passed"], summary["measured"], overall))
+    if summary["harness_errors"]:
+        typer.echo("\n{} harness error(s) -- not counted in the pass rate, see runs/".format(
+            summary["harness_errors"]))
+    typer.echo("\nwall clock {}s".format(outcome.wall_seconds) +
+               ("   total cost ${:.4f}".format(outcome.spent_usd) if outcome.spent_usd else ""))
 
 
 @app.command("list")

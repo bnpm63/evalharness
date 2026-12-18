@@ -1107,6 +1107,231 @@ cat runs/<run_id>/agent.log     # what it actually did
 
 ---
 
+## Phase 5 — The parallel runner: job queue, worker pool, retries, resume
+
+### What we built
+
+`harness batch` runs many attempts at once. It **plans** every job up front (one per task ×
+attempt, each with its run_id), writes that plan to a **manifest** on disk, then puts the
+jobs on a **queue** that **N worker threads** pull from. Harness errors are retried with
+backoff, using the same run_id, so a retry overwrites its result instead of adding a second
+one. Wrong answers are never retried. Ctrl-C finishes the attempts in flight and
+cleans up. `--resume` finishes an interrupted batch. `harness cleanup` removes containers left
+behind by a hard kill. 279 tests.
+
+### Try it
+
+```bash
+.venv/bin/python -m harness batch --agent dummy-solve --attempts 3 --workers 4 --sandbox docker
+.venv/bin/python -m harness batch --resume <batch_id>
+.venv/bin/python -m harness cleanup
+```
+
+### The flow
+
+```
+plan_jobs()      one Job per (task, attempt); run_id minted NOW
+write_manifest() runs/batches/<batch_id>.json  <- the plan, on disk, before any work
+queue.Queue      (job, retries) pairs waiting
+N workers        loop: get -> run_attempt -> retry or record -> task_done
+summarize()      pass rates from what's on disk, harness errors excluded
+```
+
+Planning and running are separate on purpose. Planning is instant and recorded. Running is
+slow, parallel and interruptible, and it can always be checked against the plan.
+
+### Concurrency vs parallelism (they'll ask)
+
+**Concurrency** = *managing* several things in progress at once. **Parallelism** = *executing*
+several things at the same instant on different cores.
+
+My workers are **threads**. Python's GIL means only one thread runs Python bytecode at a
+time, so the threads are concurrent, not parallel. That's fine, because a worker spends
+almost all its time **waiting**: on `docker exec`, on pytest in a subprocess, on the API. A
+waiting thread releases the GIL. The real parallel work happens in containers and
+subprocesses, which are separate OS processes on separate cores.
+
+**Alternatives I didn't pick:**
+- **multiprocessing**: true parallelism for Python code, but there's no heavy Python
+  computation here to speed up. It would add process start-up, pickling every job and result,
+  and harder debugging.
+- **Redis/Celery**: the right tool if workers ran on different machines. They don't.
+- **asyncio**: would work for I/O, but `subprocess.run` and the Docker calls are blocking,
+  so I'd be wrapping everything in executors anyway. Threads say the same thing more simply.
+
+### What I measured
+
+| workers | wall clock (9 Docker attempts) | speedup |
+| --- | --- | --- |
+| 1 | 6.8 s | 1.0× |
+| 2 | 4.0 s | 1.7× |
+| 4 | 2.8 s | 2.4× |
+| 8 | 2.4 s | 2.8× |
+
+Not linear, and that's the interesting part. 8 workers isn't 8× faster because some of the
+work is **serial**. The Docker daemon creates and starts containers partly one at a time,
+and the Docker VM has finite CPU. More workers only shorten the parallel part. This is
+**Amdahl's law**: the part you can't parallelise sets the ceiling.
+
+### Retries: the four rules
+
+1. **Only `harness_error` is retried.** Wrong answers and agent crashes are measurements;
+   retrying them until something passes is reward-hacking my own benchmark.
+2. **A retry reuses the run_id.** It overwrites `runs/<run_id>/result.json`, so 3 tries
+   produce 1 result. `retries: 2` is recorded on it, so nothing is hidden either.
+3. **Bounded:** `--max-retries` (default 2), with exponential backoff (2s, 4s, …), so a rate
+   limit gets time to clear instead of being hammered.
+4. **`put()` before `task_done()`.** The re-queue happens *before* the worker marks the
+   current item done. `put()` raises the queue's count of unfinished items before
+   `task_done()` lowers it, so the batch can't see an empty queue and finish while a retry is
+   still in flight. Swap the two lines and you get a race where the batch sometimes ends
+   early and silently drops jobs.
+
+### What happens if a worker crashes mid-run (they'll ask this too)
+
+Three different crashes, three different answers:
+
+| Crash | What happens | Why it's safe |
+| --- | --- | --- |
+| **Exception in one attempt** (a harness bug, a bad agent build) | `_attempt()` catches it, writes a `harness_error` result, and the worker moves on. | If the thread died instead, its job would count as unfinished forever and **the batch would hang**. There's a test with a deadline for exactly this. |
+| **Ctrl-C** | Main thread catches `KeyboardInterrupt`, sets a stop flag. Workers finish their current attempt (so their `finally` removes the container), then stop taking new jobs. Exit code 130. | Checked by hand: 2 containers mid-run → 0 after. Unstarted jobs have no result file, so resume knows to run them. |
+| **`kill -9`, Python crash, laptop lid** | Nothing in my code runs. Containers are left behind. Some results may be half-written. | `harness cleanup` removes every container with the `harness.managed=true` label. `--resume` skips run_ids with a complete result, and **treats a truncated result.json as not done**. |
+
+The honest summary: **graceful shutdown for Ctrl-C, a janitor plus resume for everything
+else.** No program can run cleanup code after `kill -9`. The design makes sure that's
+recoverable.
+
+### Resume, and why it's correct
+
+`--resume <batch_id>` loads the manifest and checks each run_id:
+
+- `result.json` exists with a real status → **done**, skip it
+- missing → run it
+- `harness_error` → run it again (that was never a measurement)
+- unparseable (half-written) → run it again
+
+Since every job's run_id came from the manifest, a resumed batch can never produce more
+results than were planned. It can't double-count, even across a crash. Checked by hand:
+interrupted at 6/18, resumed, finished at 18/18.
+
+### Pass rate: who's in the denominator
+
+| Status | In the pass rate? | Why |
+| --- | --- | --- |
+| `passed` | yes, as a pass | |
+| `failed` | yes, as a fail | The agent was wrong. |
+| `agent_error` | yes, as a fail | It crashed or ran out of time. That's a real failure. |
+| `harness_error` | **no**, reported separately | My infrastructure broke. Counting it would let my bugs lower the agent's score. Hiding it would let my bugs hide. |
+
+And if nothing was measured, the pass rate is `None`, not `0%`. 0% claims the agent failed
+everything; `None` says we learned nothing.
+
+### Key concepts
+
+**Job queue**: a list of work waiting to be done; producers add, consumers take. It
+decouples *deciding* what to run from *running* it. `queue.Queue` is thread-safe: two
+workers can never get the same item.
+
+**Worker pool**: a fixed number of workers looping "take a job, do it". The fixed size is
+the throttle: `--workers 4` means at most 4 containers and 4 × 512 MB at once, however many
+jobs are queued.
+
+**Lock (mutex)**: lets only one thread at a time run a block of code. I hold it around the
+few lines that touch shared state (the results dict, the running cost, printing) and
+**never around `run_attempt`**. A lock around the slow part would make the pool one-at-a-time.
+
+**Race condition**: a bug that depends on the timing of threads. It passes on Tuesday and
+fails on Thursday. The `put`/`task_done` order is a race I avoided on purpose.
+
+**Sentinel**: a special value meaning "stop". Each worker gets one `_STOP` object at the
+end. It's a unique `object()` rather than `None`, so no real job can be mistaken for it.
+
+**Exponential backoff**: waiting longer after each failure (2s, 4s, 8s…). It gives an
+overloaded API time to recover instead of hammering it.
+
+**Daemon thread**: a thread that won't keep Python alive on its own. Workers are daemons
+as a backstop; the main loop still shuts them down properly with sentinels.
+
+**Amdahl's law**: the speedup from parallelism is limited by the part that can't be
+parallelised. My 2.8× at 8 workers is it, measured.
+
+**Dependency injection**: `BatchConfig.agent_factory` defaults to `build_agent`, but tests
+pass in agents that fail on purpose. The pool never needs to know which agents exist, and
+tests can make it misbehave in exactly the way they want.
+
+### Decisions and trade-offs
+
+**Plan first, write a manifest, then run.** The alternative is generating jobs as you go.
+Planning first is what makes resume possible and double-counting impossible: the manifest
+is the definition of "the whole batch".
+
+**A fresh agent object per job.** The alternative is one shared agent. If that agent ever
+kept state, like a counter or a connection, sharing it between threads would be a race
+condition. A spec string is safe to share.
+
+**Polling `unfinished_tasks` instead of `queue.join()`.** `join()` blocks in a way Ctrl-C
+can't cleanly interrupt. A 50 ms poll keeps the main thread responsive. It costs a little
+CPU, which is irrelevant here.
+
+**`--timeout` caps the task timeout, never raises it.** A task author sets 20 s for a
+reason. `dataclasses.replace` makes a modified copy because `Task` is frozen and shared by
+every worker, and there's a test that the original isn't touched. That's Phase 1's frozen
+dataclass paying off.
+
+**The budget is checked between jobs.** Spend happens inside an attempt, so the budget can
+only stop the *next* job, not the current one. Jobs it stops get **no** result file;
+writing a fake "failed" would be a lie, and leaving them empty lets resume finish them.
+
+**Distinct exit codes: 0 / 1 / 3 / 130.** My first version exited 0 for an interrupted
+batch whose 6 finished jobs had all passed. 6 of 18 jobs, exit 0. A CI job would have
+called that a success. Now 0 means "the whole planned batch ran and passed", 3 means stopped
+by budget, 130 means Ctrl-C (128 + SIGINT's number 2, the shell convention).
+
+### Likely interview questions
+
+**Q: Concurrency or parallelism, and why threads?**
+Concurrency. Threads under the GIL don't run Python in parallel, but my workers spend nearly
+all their time waiting on Docker, subprocesses and the API, and a waiting thread releases
+the GIL. The parallel work happens in containers, which are separate processes.
+Multiprocessing would add pickling and start-up cost to speed up Python code I'm not
+actually running much of.
+
+**Q: How do retries avoid double-counting?**
+The run_id is minted when the job is planned, before any work. A retry re-queues the same
+job with the same run_id, so it overwrites the same result file. Three tries, one result,
+with `retries: 2` recorded on it. And only harness errors are retried. Retrying wrong
+answers until one passes would be reward-hacking my own benchmark.
+
+**Q: A worker crashes mid-run. What happens?**
+Depends what "crashes" means. An exception inside an attempt is caught and written as a
+harness error. Otherwise the job stays "unfinished" forever and the batch hangs, and I have
+a test with a deadline for that. Ctrl-C lets in-flight attempts finish so their containers
+are cleaned up, then exits 130. `kill -9` runs none of my code, so containers can leak:
+`harness cleanup` removes them by label, and `--resume` reruns anything without a complete
+result, including half-written ones.
+
+**Q: Why didn't 8 workers give you 8× speed?**
+I measured 2.8×. Part of each attempt is serial: the Docker daemon creates and starts
+containers partly one at a time, and the Docker VM has limited CPU. Amdahl's law: the
+serial fraction sets the ceiling. For real agents the ratio would be much better, because
+each attempt is minutes of API waiting, which parallelises perfectly. Then the limit would
+be the API's rate limits, which is why backoff exists.
+
+**Q: Why are harness errors excluded from the pass rate?**
+They aren't measurements of the agent; they say my infrastructure broke. Counting them as
+failures would let my bugs lower the agent's score. But they're reported separately, and
+the batch exits non-zero if any happened, so they can't hide either.
+
+### Explain it yourself
+
+1. Swap the two lines so `task_done()` runs before the retry's `put()`. Describe the exact
+   sequence of events that makes the batch finish early, and what the summary would show.
+2. You start an 18-job batch, it's killed with `kill -9` after 6, and one result file is
+   half-written. Walk through everything you do to get a correct final result, and why none
+   of it can double-count.
+
+---
+
 ## Phase sections still to come
 
 _(Added as we complete each phase: What we built · How it works · Key concepts ·

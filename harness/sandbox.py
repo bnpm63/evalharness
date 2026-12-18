@@ -52,6 +52,7 @@ IMAGE_RECIPES = {
     AGENT_IMAGE: {"dockerfile": "Dockerfile.agent", "base": DEFAULT_IMAGE},
 }
 WORKDIR = "/work"
+MANAGED_LABEL = "harness.managed=true"
 SANDBOX_UID = 1000   # must match the `agent` user in sandbox/Dockerfile
 SANDBOX_GID = 1000
 
@@ -273,7 +274,9 @@ class DockerSandbox(Sandbox):
     # --- lifecycle ---
 
     def _create_and_start(self) -> None:
-        argv = [self.docker, "create", "--name", self.name]
+        # The label is how `harness cleanup` finds our containers after a hard kill,
+        # without touching anything else running on the machine.
+        argv = [self.docker, "create", "--name", self.name, "--label", MANAGED_LABEL]
         argv += self._limit_flags()
         argv += ["--workdir", WORKDIR, self.image, "sleep", "infinity"]
 
@@ -454,6 +457,27 @@ def docker_binary() -> str:
         "docker not found. Install Docker Desktop, launch it once, then open a new "
         "terminal so its CLI is on your PATH."
     )
+
+
+def remove_leftover_containers() -> int:
+    """Force-remove every container this harness created. Returns how many.
+
+    The answer to "what if the harness is killed mid-run?". Ctrl-C is handled gracefully:
+    workers finish their current attempt and their `finally` blocks remove the container.
+    But `kill -9`, a crash of Python itself, or a laptop lid closing mid-run skips every
+    `finally` in the program, and those containers stay behind holding memory. This is the
+    janitor for that case. It must not be run while a batch is in progress -- it would
+    remove that batch's live containers too.
+    """
+    binary = docker_binary()
+    listed = subprocess.run(
+        [binary, "ps", "-aq", "--filter", "label=" + MANAGED_LABEL],
+        capture_output=True, text=True,
+    )
+    ids = listed.stdout.split()
+    if ids:
+        subprocess.run([binary, "rm", "--force"] + ids, capture_output=True, text=True)
+    return len(ids)
 
 
 def docker_available() -> bool:

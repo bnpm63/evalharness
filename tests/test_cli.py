@@ -171,3 +171,182 @@ def test_dummy_agents_do_not_get_the_network_by_accident(tiny_task, runs_root):
                                  "--sandbox", "local", "--runs-root", str(runs_root)])
 
     assert "network" not in result.stdout.lower()
+
+
+# --- batch ----------------------------------------------------------------------------
+
+def make_tasks_dir(task_factory, names=("task-a", "task-b")):
+    tasks = [task_factory(name=n) for n in names]
+    return tasks[0].path.parent
+
+
+def test_batch_runs_every_task_and_attempt(task_factory, runs_root):
+    tasks_dir = make_tasks_dir(task_factory)
+
+    result = runner.invoke(app, ["batch", "--tasks-dir", str(tasks_dir), "--agent", "dummy-solve",
+                                 "--attempts", "3", "--workers", "3", "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 0, result.output
+    assert "6 jobs" in result.stdout
+    assert "[  6/6]" in result.stdout
+    assert "overall" in result.stdout and "100%" in result.stdout
+
+
+def test_batch_exits_1_when_anything_fails(task_factory, runs_root):
+    tasks_dir = make_tasks_dir(task_factory)
+
+    result = runner.invoke(app, ["batch", "--tasks-dir", str(tasks_dir), "--agent", "dummy",
+                                 "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 1
+    assert "0%" in result.stdout
+
+
+def test_batch_can_select_tasks(task_factory, runs_root):
+    tasks_dir = make_tasks_dir(task_factory)
+
+    result = runner.invoke(app, ["batch", "--tasks-dir", str(tasks_dir), "--task", "task-b",
+                                 "--agent", "dummy-solve", "--runs-root", str(runs_root)])
+
+    assert "1 jobs" in result.stdout
+    assert "task-b" in result.stdout
+    assert "task-a" not in result.stdout
+
+
+def test_batch_rejects_an_unknown_task_id(task_factory, runs_root):
+    tasks_dir = make_tasks_dir(task_factory)
+
+    result = runner.invoke(app, ["batch", "--tasks-dir", str(tasks_dir), "--task", "nope",
+                                 "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 2
+    assert "unknown task id" in result.output
+
+
+def test_batch_writes_a_manifest(task_factory, runs_root):
+    tasks_dir = make_tasks_dir(task_factory)
+
+    runner.invoke(app, ["batch", "--tasks-dir", str(tasks_dir), "--agent", "dummy",
+                        "--attempts", "2", "--runs-root", str(runs_root)])
+
+    manifests = list((runs_root / "batches").glob("*.json"))
+    assert len(manifests) == 1
+    assert len(json.loads(manifests[0].read_text())["jobs"]) == 4
+
+
+def test_batch_resume_finishes_without_rerunning(task_factory, runs_root):
+    tasks_dir = make_tasks_dir(task_factory)
+    runner.invoke(app, ["batch", "--tasks-dir", str(tasks_dir), "--agent", "dummy-solve",
+                        "--attempts", "2", "--runs-root", str(runs_root)])
+    manifest = next((runs_root / "batches").glob("*.json"))
+    batch_id = manifest.stem
+    # Simulate a crash: delete one finished result.
+    victim = json.loads(manifest.read_text())["jobs"][0]["run_id"]
+    import shutil
+    shutil.rmtree(runs_root / victim)
+
+    result = runner.invoke(app, ["batch", "--resume", batch_id, "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 0, result.output
+    assert "3 of 4 jobs already finished" in result.stdout
+    assert "[  1/1]" in result.stdout
+    assert (runs_root / victim / "result.json").is_file()
+    # The summary covers the whole batch, not just the one job this call ran.
+    assert "overall                         4         4" in result.stdout
+
+
+def test_batch_resume_of_an_unknown_batch(runs_root):
+    result = runner.invoke(app, ["batch", "--resume", "nope", "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 2
+    assert "no batch manifest" in result.output
+
+
+def test_batch_refuses_an_untrusted_agent_locally(task_factory, runs_root):
+    tasks_dir = make_tasks_dir(task_factory)
+
+    result = runner.invoke(app, ["batch", "--tasks-dir", str(tasks_dir), "--agent", "claude-code",
+                                 "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 2
+    assert "refusing to run claude-code in the local sandbox" in result.output
+
+
+@needs_docker
+def test_batch_in_docker_leaves_no_containers_behind(task_factory, runs_root):
+    import subprocess
+    from harness.sandbox import MANAGED_LABEL, docker_binary
+
+    tasks_dir = make_tasks_dir(task_factory)
+    result = runner.invoke(app, ["batch", "--tasks-dir", str(tasks_dir), "--agent", "dummy-solve",
+                                 "--attempts", "2", "--workers", "4", "--sandbox", "docker",
+                                 "--runs-root", str(runs_root)])
+
+    listed = subprocess.run([docker_binary(), "ps", "-aq", "--filter", "label=" + MANAGED_LABEL],
+                            capture_output=True, text=True)
+    assert result.exit_code == 0, result.output
+    assert listed.stdout.strip() == ""
+
+
+@needs_docker
+def test_cleanup_removes_orphaned_containers():
+    """Simulate kill -9: create a container and never close it."""
+    from harness.sandbox import DockerSandbox, ensure_image
+
+    ensure_image()
+    orphan = DockerSandbox(label="orphan")   # deliberately not closed
+
+    result = runner.invoke(app, ["cleanup"])
+
+    assert result.exit_code == 0
+    assert "removed 1 leftover container(s)" in result.stdout
+    orphan._closed = True   # already gone; stop close() from trying again
+
+
+# --- batch exit codes -----------------------------------------------------------------
+
+def _summary(measured, passed, harness_errors=0):
+    return {"measured": measured, "passed": passed, "harness_errors": harness_errors}
+
+
+def _outcome(stopped_reason=None):
+    from harness.parallel import BatchOutcome
+    return BatchOutcome(batch_id="b", stopped_reason=stopped_reason)
+
+
+def test_exit_0_only_for_a_complete_all_pass_batch():
+    from harness.cli import batch_exit_code
+
+    assert batch_exit_code(_summary(6, 6), _outcome()) == 0
+
+
+def test_an_interrupted_batch_is_never_exit_0():
+    """Six of eighteen jobs ran and passed, then Ctrl-C. That is not success."""
+    from harness.cli import batch_exit_code
+
+    assert batch_exit_code(_summary(6, 6), _outcome("interrupted")) == 130
+
+
+def test_a_budget_stopped_batch_is_incomplete():
+    from harness.cli import batch_exit_code
+
+    assert batch_exit_code(_summary(3, 3), _outcome("budget of $2.50 reached")) == 3
+
+
+def test_any_failure_is_exit_1():
+    from harness.cli import batch_exit_code
+
+    assert batch_exit_code(_summary(6, 5), _outcome()) == 1
+
+
+def test_harness_errors_are_not_exit_0_even_if_every_measured_run_passed():
+    """Excluded from the pass rate, but not invisible: something still broke."""
+    from harness.cli import batch_exit_code
+
+    assert batch_exit_code(_summary(5, 5, harness_errors=1), _outcome()) == 1
+
+
+def test_nothing_measured_is_not_success():
+    from harness.cli import batch_exit_code
+
+    assert batch_exit_code(_summary(0, 0), _outcome()) == 1

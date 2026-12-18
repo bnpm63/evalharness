@@ -89,6 +89,8 @@ class RunResult:
     status: str
     attempt: int = 1
     sandbox: str = "local"   # which execution environment this ran in
+    batch_id: str = None     # which batch planned this run, so a batch can be resumed
+    retries: int = 0         # how many times infrastructure trouble forced a re-run
     started_at: str = ""
     finished_at: str = ""
     duration_seconds: float = 0.0

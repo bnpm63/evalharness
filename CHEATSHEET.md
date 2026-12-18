@@ -95,6 +95,22 @@ filesystem, credentials, grading environment, host resources. No longer protecte
 reachable over the network. The real ceiling is a **spending cap on the key**; the key is
 injected at runtime and redacted from logs. At scale: an egress proxy allowing only the API.
 
+## The parallel runner (Phase 5)
+
+- **Plan, then run.** Every job gets its run_id at planning time, and the plan goes in a
+  manifest on disk *before* any work. Resume = "run every planned run_id without a
+  complete result". Can't double-count, even across a crash.
+- **Threads, not processes:** workers are waiting on Docker/the API, and waiting threads
+  release the GIL. Concurrent, not parallel; the parallelism happens in containers.
+- **Retries:** harness errors only, same run_id, bounded, exponential backoff.
+  `put()` the retry *before* `task_done()`, or the batch can finish early.
+- **Crashes:** exception → caught, recorded as harness error (else the batch hangs).
+  Ctrl-C → in-flight attempts finish, containers cleaned, exit 130. `kill -9` → `cleanup`
+  removes containers by label, `--resume` reruns anything incomplete.
+- **Measured:** 1→8 workers gave 2.8×, not 8×. The Docker daemon is partly serial
+  (Amdahl's law). Real agents spend minutes waiting on the API, so they'd scale much better.
+- **Bug:** an interrupted batch exited 0 (6 of 18 jobs, all passed). Now 0 / 1 / 3 / 130.
+
 ## Vocabulary
 
 **Image** = read-only filesystem template (class). **Container** = running instance
@@ -107,5 +123,5 @@ mode** = one command in, output and an exit code out, no terminal UI.
 
 ## Numbers to remember
 
-247 MB base image, 863 MB agent image · container starts in ~0.3 s · 230 tests · $0 to
+247 MB base image, 863 MB agent image · container starts in ~0.3 s · 279 tests · $0 to
 run the whole suite, including the real-agent path via a stub CLI · zero leaked containers

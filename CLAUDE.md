@@ -74,6 +74,10 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Build the agent image: `.venv/bin/python -m harness build-image --image harness-sandbox-agent:0.1`
 - Real agent (costs money, needs `.env`): `--agent claude-code --sandbox docker-agent --max-cost 0.50`
 - Pin a model: `--agent claude-code:claude-sonnet-5-5`
+- Parallel batch: `.venv/bin/python -m harness batch --agent dummy-solve --attempts 3 --workers 4 --sandbox docker`
+- Resume an interrupted batch: `.venv/bin/python -m harness batch --resume <batch_id>`
+- Remove containers left by a hard kill: `.venv/bin/python -m harness cleanup`
+- Batch exit codes: 0 all passed, 1 some failed, 3 stopped by budget, 130 interrupted
 
 ## Rules for secrets and cost
 
