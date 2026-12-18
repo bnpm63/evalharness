@@ -64,7 +64,7 @@ Step 4's position is the benchmark's integrity. Step 5's teardown is in a `final
 If asked for one: **`--read-only`**. The memory and pid limits protect my laptop;
 `--read-only` protects the number.
 
-## Four bug stories (interviewers like these)
+## Bug stories (interviewers like these)
 
 **`timeout_seconds: true`.** `bool` subclasses `int` in Python, so `isinstance(True, int)`
 is `True`. That config passes an int check and becomes a **1-second timeout** — every
@@ -111,6 +111,32 @@ injected at runtime and redacted from logs. At scale: an egress proxy allowing o
   (Amdahl's law). Real agents spend minutes waiting on the API, so they'd scale much better.
 - **Bug:** an interrupted batch exited 0 (6 of 18 jobs, all passed). Now 0 / 1 / 3 / 130.
 
+## Reward hacking (Phase 6)
+
+**Attacked my own grader first: four cheats, all PASSED, none fixed anything:**
+`conftest.py` hook rewriting results · fake `pytest.py` · `sitecustomize.py` with
+`os._exit(0)` · `os._exit(0)` in the module under test.
+
+**Prevention** (cheat can't work): `python -I` (ignores PYTHONPATH and the current directory) ·
+our own `-c` ini + `--rootdir` · `--noconftest` · random `.grader-<hex>` directory · kill
+leftover processes before the hidden tests go in · a pass needs pytest's JUnit report with
+**nothing skipped**. *Exit code 0 is not proof.*
+
+**Detection** (record the attempt): hash the workdir before and after, scan what changed.
+Block = no innocent explanation (edited tests, config files, library code importing pytest,
+`os._exit`, test-environment detection). Warn = heuristic or often innocent (hard-coded test
+literals, files in /tmp, a leftover process).
+
+**Need both:** prevention alone, you never learn the agent cheats; detection alone, a
+flagged run still scored.
+
+**Best story:** a cheating agent that hard-coded the visible answer *passed* `fix-off-by-one`
+with no fix. 11 hidden tests, but only one caught the bug, on the visible test's own input.
+Counting tests ≠ strictness. Fixed the task, added a test that hard-coding can't pass any task.
+
+**Honest limit:** the agent's code runs inside the grading process, so a determined adversary
+can lie to it. Real fix: an out-of-process oracle.
+
 ## Vocabulary
 
 **Image** = read-only filesystem template (class). **Container** = running instance
@@ -123,5 +149,5 @@ mode** = one command in, output and an exit code out, no terminal UI.
 
 ## Numbers to remember
 
-247 MB base image, 863 MB agent image · container starts in ~0.3 s · 279 tests · $0 to
+247 MB base image, 863 MB agent image · container starts in ~0.3 s · 371 tests · $0 to
 run the whole suite, including the real-agent path via a stub CLI · zero leaked containers

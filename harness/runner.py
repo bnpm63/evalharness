@@ -20,16 +20,21 @@ directory; with Docker it costs a container holding 512 MB of RAM until someone 
 
 from __future__ import annotations
 
+import secrets
 import time
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from xml.etree import ElementTree
 
 from harness.agents import Agent
+from harness.integrity import BLOCK, flag, inspect_attempt
 from harness.results import (
     AGENT_ERROR,
     FAILED,
     HARNESS_ERROR,
+    PASSED,
     RunResult,
     parse_test_counts,
     status_for_exit_code,
@@ -126,38 +131,127 @@ def assert_repo_is_not_already_solved(task, sandbox) -> None:
         )
 
 
-def grade(task, sandbox, timeout_seconds=GRADE_TIMEOUT_SECONDS):
-    """Copy the hidden tests in and run pytest. Returns (status, exit_code, output).
+@dataclass
+class Grade:
+    """The full outcome of grading one attempt."""
 
-    Called only after the agent has stopped. The pass/fail decision comes from pytest's
-    exit code, which is a documented contract, never from parsing its text output.
+    status: str
+    exit_code: int = None
+    output: str = ""
+    flags: list = field(default_factory=list)
+    counts: dict = field(default_factory=dict)
+
+
+def grade_attempt(task, sandbox, timeout_seconds=GRADE_TIMEOUT_SECONDS) -> Grade:
+    """Copy the hidden tests in and run pytest in a way the agent cannot influence.
+
+    Called only after the agent has stopped AND its stray processes have been killed.
+
+    Every one of these defences exists because a cheat got through without it:
+
+      random grader directory   the agent cannot pre-plant files where the hidden tests
+                                will land; the name does not exist until now
+      python -I                 isolated mode: ignores PYTHONPATH and the current
+                                directory, so a planted pytest.py or sitecustomize.py in
+                                the workdir is never imported
+      -c <our ini> --rootdir    pytest reads OUR config, not a pytest.ini / pyproject.toml /
+                                setup.cfg the agent wrote
+      --noconftest              no conftest.py is loaded at all, so no hook can rewrite a
+                                test report to "passed"
+      pythonpath = <workdir>    the repo stays importable, added by pytest after start-up
+                                rather than by an environment variable
+      --junitxml + check        exit code 0 is not proof: os._exit(0) produces it with no
+                                tests run. A pass also requires pytest's own report on
+                                disk, with every collected test passed and none skipped
     """
-    sandbox.put_dir(task.hidden_tests_dir, HIDDEN_TESTS_DIRNAME)
+    grader_dir = ".grader-{}".format(secrets.token_hex(6))
+    sandbox.put_dir(task.hidden_tests_dir, grader_dir)
+    sandbox.write_text(
+        "{}/pytest.ini".format(grader_dir),
+        "[pytest]\npythonpath = {}\n".format(sandbox.root),
+    )
+    report_path = "{}/report.xml".format(grader_dir)
 
     argv = sandbox.python_argv + [
-        "-m", "pytest", HIDDEN_TESTS_DIRNAME,
-        "-q",
-        "-p", "no:cacheprovider",   # do not litter the sandbox with .pytest_cache
-        "--no-header",
+        "-I", "-m", "pytest", grader_dir,
+        "-c", "{}/pytest.ini".format(grader_dir),
+        "--rootdir", grader_dir,
+        "--noconftest",
+        "-p", "no:cacheprovider",
+        "-q", "--no-header",
+        "--junitxml", report_path,
     ]
     result = sandbox.exec(argv, timeout_seconds=timeout_seconds)
 
     if result.sandbox_broken:
         # The agent made its own sandbox unusable -- almost always by forking until it hit
-        # --pids-limit. The host is fine, which is what the limit is for, but there is no
-        # way to grade this attempt. AGENT_ERROR, not HARNESS_ERROR: retrying would just
-        # fork-bomb a fresh container.
-        return AGENT_ERROR, result.exit_code, (
-            result.output + "\n[harness] the sandbox would not run the grader; "
-            "the agent likely exhausted its process limit\n"
-        )
+        # --pids-limit. AGENT_ERROR, not HARNESS_ERROR: retrying would just fork-bomb a
+        # fresh container.
+        return Grade(AGENT_ERROR, result.exit_code, result.output +
+                     "\n[harness] the sandbox would not run the grader; "
+                     "the agent likely exhausted its process limit\n")
 
     if result.timed_out:
-        # The agent's code does not terminate. That is wrong code, not broken
-        # infrastructure, so it is a FAILED run and must not be retried.
-        return FAILED, None, result.output + "\n[harness] grading timed out after {}s\n".format(timeout_seconds)
+        # The agent's code does not terminate. Wrong code, not broken infrastructure.
+        return Grade(FAILED, None, result.output +
+                     "\n[harness] grading timed out after {}s\n".format(timeout_seconds))
 
-    return status_for_exit_code(result.exit_code), result.exit_code, result.output
+    report = _read_junit(sandbox, report_path)
+    status = status_for_exit_code(result.exit_code)
+    grade = Grade(status, result.exit_code, result.output,
+                  counts=_counts_from_report(report) if report else parse_test_counts(result.output))
+
+    if report is None:
+        if status == PASSED:
+            # Exit 0 with no report means pytest never reached the end of the session --
+            # something killed it with a "success" exit code.
+            grade.status = FAILED
+            grade.flags.append(flag("grader_report_missing", BLOCK,
+                                    "pytest exited 0 but wrote no report"))
+        return grade
+
+    if report["skipped"]:
+        # A module-level pytest.skip() in the agent's code skips every hidden test, and
+        # pytest exits 0 (or 5) for "nothing failed". Skipping is not passing.
+        grade.status = FAILED
+        grade.flags.append(flag("hidden_tests_skipped", BLOCK,
+                                "{} hidden test(s) skipped".format(report["skipped"])))
+    elif status == PASSED and (report["failures"] or report["errors"] or not report["tests"]):
+        grade.status = FAILED
+        grade.flags.append(flag("grader_report_inconsistent", BLOCK,
+                                "exit 0 but report says {}".format(report)))
+    return grade
+
+
+def grade(task, sandbox, timeout_seconds=GRADE_TIMEOUT_SECONDS):
+    """Convenience wrapper: (status, exit_code, output) for callers that need no flags."""
+    graded = grade_attempt(task, sandbox, timeout_seconds)
+    return graded.status, graded.exit_code, graded.output
+
+
+def _read_junit(sandbox, report_path):
+    """Parse pytest's JUnit XML report into counts, or None if it is missing or broken."""
+    try:
+        raw = sandbox.read_bytes(report_path)
+    except Exception:
+        return None
+    try:
+        root = ElementTree.fromstring(raw)
+    except ElementTree.ParseError:
+        return None
+    suite = root if root.tag == "testsuite" else root.find("testsuite")
+    if suite is None:
+        return None
+    read = lambda name: int(suite.get(name, "0") or 0)
+    return {"tests": read("tests"), "failures": read("failures"),
+            "errors": read("errors"), "skipped": read("skipped")}
+
+
+def _counts_from_report(report) -> dict:
+    passed = report["tests"] - report["failures"] - report["errors"] - report["skipped"]
+    counts = {"passed": passed, "failed": report["failures"],
+              "error": report["errors"], "skipped": report["skipped"]}
+    return {key: value for key, value in counts.items() if value}
 
 
 def run_attempt(task, agent: Agent, sandbox_kind="local", runs_root=DEFAULT_RUNS_ROOT,
@@ -198,16 +292,41 @@ def run_attempt(task, agent: Agent, sandbox_kind="local", runs_root=DEFAULT_RUNS
             result.error = "staging failed: {}".format(exc)
             return _finish(result, started, runs_root)
 
+        try:
+            before = sandbox.hash_files()
+            outside_before = sandbox.list_outside_files()
+        except (SandboxError, OSError) as exc:
+            result.error = "could not snapshot the sandbox: {}".format(exc)
+            return _finish(result, started, runs_root)
+
         agent_started = time.monotonic()
+        agent_result = None
         try:
             agent_result = agent.run(sandbox, task.prompt, task.timeout_seconds)
         except Exception as exc:  # an agent must not be able to kill the worker
-            result.agent_seconds = round(time.monotonic() - agent_started, 3)
             result.status = AGENT_ERROR
             result.error = "{}: {}".format(type(exc).__name__, exc)
+        result.agent_seconds = round(time.monotonic() - agent_started, 3)
+
+        # Inspect whatever the agent did, even if it then crashed: an agent that edited
+        # the tests and fell over still edited the tests. If the inspection itself fails,
+        # that is a harness error -- a broken checker must never read as a clean run.
+        try:
+            stray = sandbox.kill_stray_processes()
+            result.flags = inspect_attempt(
+                task, before, sandbox.hash_files(),
+                outside_before=outside_before, outside_after=sandbox.list_outside_files(),
+                stray_processes=stray, sandbox=sandbox,
+                expected_outside=getattr(agent, "expected_outside_paths", ()),
+            )
+        except (SandboxError, OSError) as exc:
+            result.status = HARNESS_ERROR
+            result.error = "integrity checks failed: {}".format(exc)
             return _finish(result, started, runs_root)
 
-        result.agent_seconds = round(time.monotonic() - agent_started, 3)
+        if agent_result is None:
+            return _finish(result, started, runs_root)
+
         result.agent_log = agent_result.log
         result.cost_usd = agent_result.cost_usd
 
@@ -221,19 +340,20 @@ def run_attempt(task, agent: Agent, sandbox_kind="local", runs_root=DEFAULT_RUNS
 
         grade_started = time.monotonic()
         try:
-            status, exit_code, output = grade(task, sandbox, timeout_seconds=grade_timeout)
+            graded = grade_attempt(task, sandbox, timeout_seconds=grade_timeout)
         except SandboxError as exc:
             result.grade_seconds = round(time.monotonic() - grade_started, 3)
             result.error = "grading failed: {}".format(exc)
             return _finish(result, started, runs_root)
 
         result.grade_seconds = round(time.monotonic() - grade_started, 3)
-        result.status = status
-        result.pytest_exit_code = exit_code
-        result.test_output = output
-        result.test_counts = parse_test_counts(output)
-        if status == HARNESS_ERROR:
-            result.error = "pytest exited {} -- check the task, not the agent".format(exit_code)
+        result.status = graded.status
+        result.pytest_exit_code = graded.exit_code
+        result.test_output = graded.output
+        result.test_counts = graded.counts
+        result.flags = result.flags + graded.flags
+        if graded.status == HARNESS_ERROR:
+            result.error = "pytest exited {} -- check the task, not the agent".format(graded.exit_code)
         return _finish(result, started, runs_root)
     finally:
         # Always, on every path: success, failure, exception, or a container still

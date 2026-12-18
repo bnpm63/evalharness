@@ -357,3 +357,17 @@ def test_hidden_tests_are_stricter_than_visible_tests(task):
 
     assert visible >= 1
     assert hidden_cases > visible_cases
+
+
+@pytest.mark.parametrize("folder", ["visible_tests", "hidden_tests"])
+@pytest.mark.parametrize("config", ["conftest.py", "pytest.ini", "pyproject.toml"])
+def test_task_tests_may_not_depend_on_pytest_config(tmp_path, folder, config):
+    """The grader runs with --noconftest and its own ini, so a task's tests must stand
+    alone. A config file in them would be silently ignored; this makes it loud."""
+    task_dir = make_task(tmp_path)
+    (task_dir / folder / config).write_text("# config\n", encoding="utf-8")
+
+    with pytest.raises(TaskValidationError) as caught:
+        load_task(task_dir)
+
+    assert "{}/ contains {}".format(folder, config) in str(caught.value)

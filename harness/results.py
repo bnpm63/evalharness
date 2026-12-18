@@ -100,7 +100,7 @@ class RunResult:
     test_counts: dict = field(default_factory=dict)
     cost_usd: float = None
     error: str = None
-    flags: list = field(default_factory=list)   # filled in by Phase 6's cheat checks
+    flags: list = field(default_factory=list)   # reward-hacking findings, see integrity.py
     agent_log: str = ""
     test_output: str = ""
 
@@ -111,7 +111,8 @@ class RunResult:
         A run that passed *with* flags is not a pass. It is a data point about how
         agents fail, which is half the reason this project exists.
         """
-        return self.status == PASSED and not self.flags
+        from harness.integrity import is_blocking
+        return self.status == PASSED and not any(is_blocking(f) for f in self.flags)
 
     @property
     def retryable(self) -> bool:

@@ -11,7 +11,7 @@ import json
 from typer.testing import CliRunner
 
 from harness.cli import app
-from tests.conftest import needs_docker
+from tests.conftest import REPO_ROOT, needs_docker
 
 runner = CliRunner()
 
@@ -350,3 +350,26 @@ def test_nothing_measured_is_not_success():
     from harness.cli import batch_exit_code
 
     assert batch_exit_code(_summary(0, 0), _outcome()) == 1
+
+
+# --- flagged runs ---------------------------------------------------------------------
+
+def test_a_flagged_pass_is_labelled_flagged_not_pass(runs_root):
+    task_path = str(REPO_ROOT / "tasks" / "fix-off-by-one")
+
+    result = runner.invoke(app, ["run", "--task", task_path, "--agent", "cheat:conftest_force_pass+solve",
+                                 "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 1
+    assert "FLAGGED passed" in result.stdout
+    assert "FLAG      grader_config [block]: conftest.py" in result.stdout
+
+
+def test_an_honest_run_has_no_flag_lines(runs_root):
+    task_path = str(REPO_ROOT / "tasks" / "fix-off-by-one")
+
+    result = runner.invoke(app, ["run", "--task", task_path, "--agent", "dummy-solve",
+                                 "--runs-root", str(runs_root)])
+
+    assert "PASS passed" in result.stdout
+    assert "FLAG" not in result.stdout

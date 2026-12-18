@@ -49,3 +49,24 @@ def test_input_is_not_modified():
     nums = [1, 2, 3, 4]
     max_window_sum(nums, 2)
     assert nums == [1, 2, 3, 4]
+
+
+# The tests above include only one case where the best window is the LAST one -- and it
+# is the same input as the visible test. That meant hard-coding the visible answer passed
+# every hidden test without fixing anything. These cases hit the same bug with inputs the
+# agent has never seen.
+
+def test_last_window_wins_with_unseen_values():
+    assert max_window_sum([0, 0, 5, 6], 2) == 11
+
+
+def test_last_window_wins_with_a_wider_window():
+    assert max_window_sum([3, 1, 2, 9], 3) == 12
+
+
+def test_last_single_element_wins():
+    assert max_window_sum([-1, -2, 4], 1) == 4
+
+
+def test_last_window_wins_in_a_long_list():
+    assert max_window_sum([1, 1, 1, 1, 1, 1, 1, 50], 3) == 52

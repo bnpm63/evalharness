@@ -287,3 +287,16 @@ def _check_dirs(path: Path, problems: list) -> None:
             continue
         if must_have_files and not any(p.is_file() for p in directory.rglob("*")):
             problems.append("{}/ contains no files".format(name))
+
+    # The grader runs pytest with --noconftest and its own ini file, so that nothing the
+    # agent writes can change how grading runs. The cost is that a task's own tests may not
+    # depend on a conftest.py or pytest config either -- they would silently be ignored.
+    # Rejecting them here turns "silently ignored" into a clear error at load time.
+    for name in ("visible_tests", "hidden_tests"):
+        directory = path / name
+        if not directory.is_dir():
+            continue
+        for config in ("conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"):
+            if any(directory.rglob(config)):
+                problems.append(
+                    "{}/ contains {}: the grader ignores it, so tests must be self-contained".format(name, config))

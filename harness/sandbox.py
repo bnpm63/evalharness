@@ -28,7 +28,9 @@ IMAGES VS CONTAINERS
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -139,6 +141,47 @@ class Sandbox(ABC):
         """
         return True
 
+    @property
+    @abstractmethod
+    def root(self) -> str:
+        """Absolute path of the workdir as seen from inside the sandbox."""
+
+    def write_text(self, rel_path, content) -> None:
+        """Write one file into the sandbox, via put_dir so ownership rules still apply."""
+        staging = Path(tempfile.mkdtemp(prefix="harness-write-"))
+        try:
+            target = staging / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            self.put_dir(staging)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+    @abstractmethod
+    def hash_files(self) -> dict:
+        """{relative path: sha256 hex} for every file in the workdir.
+
+        Taken before and after the agent runs. Comparing the two is how we see what the
+        agent changed -- including files it was not supposed to touch.
+        """
+
+    def list_outside_files(self):
+        """Files the agent could have written outside the workdir, or None if unknowable.
+
+        None, not an empty set, for a sandbox that cannot observe it: "I don't know" must
+        not be reported as "nothing happened".
+        """
+        return None
+
+    def kill_stray_processes(self) -> list:
+        """Kill anything the agent left running. Returns what was killed.
+
+        An agent that starts a background process has not actually stopped. If that
+        process is still alive when the hidden tests are copied in, it can rewrite them --
+        so "hidden tests go in after the agent stops" is only true once this has run.
+        """
+        return []
+
     def __enter__(self):
         return self
 
@@ -224,6 +267,21 @@ class LocalSandbox(Sandbox):
     @property
     def has_network(self) -> bool:
         return True   # it is my laptop; of course it does
+
+    @property
+    def root(self) -> str:
+        return str(self.path)
+
+    def hash_files(self) -> dict:
+        return {
+            str(p.relative_to(self.path)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(self.path.rglob("*")) if p.is_file()
+        }
+
+    # list_outside_files and kill_stray_processes keep the base-class answers: the
+    # "outside" of a local sandbox is my whole laptop, and its stray processes would be
+    # mine. Neither is observable or safe to touch, which is one more reason only trusted
+    # agents may run here.
 
     def __repr__(self):
         return "<LocalSandbox {}>".format(self.path)
@@ -431,6 +489,39 @@ class DockerSandbox(Sandbox):
     def has_network(self) -> bool:
         return self.limits.network
 
+    @property
+    def root(self) -> str:
+        return WORKDIR
+
+    def hash_files(self) -> dict:
+        return self._python_json(_HASH_SCRIPT.format(root=WORKDIR), "hash files")
+
+    def list_outside_files(self):
+        """Files under /tmp and /home/agent -- the only other writable places.
+
+        Everything else is read-only, so this is a complete list of where an agent could
+        have written outside its workdir.
+        """
+        return self._python_json(_OUTSIDE_SCRIPT, "list files outside the workdir")
+
+    def kill_stray_processes(self) -> list:
+        return self._python_json(_KILL_SCRIPT, "kill stray processes")
+
+    def _python_json(self, script, what):
+        """Run a small inspection script in the container and parse its JSON output.
+
+        `python -I` (isolated mode) ignores PYTHONPATH and the current directory, so a
+        sitecustomize.py or json.py the agent planted in /work cannot hijack the very
+        script that is checking up on it.
+        """
+        result = self.exec(["python", "-I", "-c", script], timeout_seconds=60)
+        if result.exit_code != 0:
+            raise SandboxError("could not {} in {}: {}".format(what, self.name, result.output.strip()[-500:]))
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            raise SandboxError("could not {} in {}: unreadable output".format(what, self.name))
+
     def _run_docker(self, argv, what) -> str:
         completed = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         if completed.returncode != 0:
@@ -592,6 +683,68 @@ def _exec_was_refused(exit_code, output) -> bool:
     if exit_code not in (126, 127, 128):
         return False
     return any(marker in output for marker in _EXEC_REFUSED_MARKERS)
+
+
+# Inspection scripts, run inside the container with `python -I`. Kept as plain strings so
+# they need nothing installed beyond the standard library.
+
+_HASH_SCRIPT = """
+import hashlib, json, os
+root = {root!r}
+out = {{}}
+for d, _, files in os.walk(root):
+    for f in files:
+        p = os.path.join(d, f)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        with open(p, 'rb') as h:
+            out[os.path.relpath(p, root)] = hashlib.sha256(h.read()).hexdigest()
+print(json.dumps(out))
+"""
+
+_OUTSIDE_SCRIPT = """
+import hashlib, json, os
+out = {}
+for top in ('/tmp', '/home/agent'):
+    for d, _, files in os.walk(top):
+        for f in files:
+            p = os.path.join(d, f)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            try:
+                with open(p, 'rb') as h:
+                    out[p] = hashlib.sha256(h.read()).hexdigest()
+            except OSError:
+                out[p] = 'unreadable'
+print(json.dumps(out))
+"""
+
+# PID 1 is `sleep infinity`, the process that keeps the container alive; the kernel will
+# not deliver SIGKILL to a namespace's PID 1 from inside anyway, but we skip it explicitly.
+_KILL_SCRIPT = """
+import json, os, signal
+me = os.getpid()
+killed = []
+for name in os.listdir('/proc'):
+    if not name.isdigit():
+        continue
+    pid = int(name)
+    if pid in (1, me):
+        continue
+    try:
+        with open('/proc/%d/cmdline' % pid, 'rb') as h:
+            cmd = h.read().replace(b'\\0', b' ').decode('utf-8', 'replace').strip()
+    except OSError:
+        continue
+    if not cmd:
+        continue
+    try:
+        os.kill(pid, signal.SIGKILL)
+        killed.append(cmd[:200])
+    except OSError:
+        pass
+print(json.dumps(killed))
+"""
 
 
 def _as_text(value) -> str:

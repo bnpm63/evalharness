@@ -78,6 +78,8 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Resume an interrupted batch: `.venv/bin/python -m harness batch --resume <batch_id>`
 - Remove containers left by a hard kill: `.venv/bin/python -m harness cleanup`
 - Batch exit codes: 0 all passed, 1 some failed, 3 stopped by budget, 130 interrupted
+- Cheating agents (prove the checks work): `--agent cheat:<strategy>` or `cheat:<strategy>+solve`; strategies listed in `harness/agents.py` STRATEGIES
+- Task rule: visible/hidden tests must be self-contained (no conftest.py or pytest config); the grader ignores them
 
 ## Rules for secrets and cost
 

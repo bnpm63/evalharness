@@ -13,6 +13,8 @@ import yaml
 
 from harness.tasks import SCHEMA_VERSION, load_task
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 from harness.sandbox import LocalSandbox, docker_available
 
 # A deliberately tiny task: add() subtracts instead of adding.

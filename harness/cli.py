@@ -187,8 +187,8 @@ def batch(
             counter["done"] += 1
             retry_note = "  (after {} retr{})".format(
                 result.retries, "y" if result.retries == 1 else "ies") if result.retries else ""
-            typer.echo("[{:>3}/{}] {:<5} {:<14} {:<24} attempt {}{}".format(
-                counter["done"], total, "PASS" if result.passed else "FAIL",
+            typer.echo("[{:>3}/{}] {:<7} {:<14} {:<24} attempt {}{}".format(
+                counter["done"], total, verdict(result),
                 result.status, result.task_id, result.attempt, retry_note))
 
     outcome = run_batch(jobs, config, batch_id=batch_id, on_result=on_result, skip_run_ids=skip)
@@ -365,8 +365,20 @@ def _load_one(path: Path):
         raise typer.Exit(code=2)
 
 
+def verdict(result) -> str:
+    """PASS, FAIL, or FLAGGED: the tests passed but a blocking flag means it doesn't count.
+
+    "FAIL passed" was the first version of this line, which is true and unreadable.
+    """
+    if result.passed:
+        return TICK
+    if result.status == "passed":
+        return "FLAGGED"
+    return CROSS
+
+
 def _print_result(result, attempt=None):
-    label = "{} {}".format(CROSS if not result.passed else TICK, result.status)
+    label = "{} {}".format(verdict(result), result.status)
     prefix = "attempt {}: ".format(attempt) if attempt else ""
     typer.echo("{}{}".format(prefix, label))
     if result.test_counts:
@@ -377,8 +389,9 @@ def _print_result(result, attempt=None):
     typer.echo("  grading   {}s".format(result.grade_seconds))
     if result.cost_usd is not None:
         typer.echo("  cost      ${:.4f}".format(result.cost_usd))
-    if result.flags:
-        typer.echo("  FLAGS     " + ", ".join(result.flags))
+    for item in result.flags:
+        from harness.integrity import describe
+        typer.echo("  FLAG      " + describe(item))
     if result.error:
         typer.echo("  error     {}".format(result.error))
     typer.echo("  sandbox   {}".format(result.sandbox))
