@@ -164,7 +164,7 @@ port, no CORS.
 
 ## CI and write-up (Phase 9)
 
-GitHub Actions: the suite on Python 3.9 + 3.12 with **real Docker + a Postgres service
+GitHub Actions: the suite on Python 3.11 + 3.12 with **real Docker + a Postgres service
 container**, dashboard type-check and build, Compose smoke test. **No secrets**: real agents are
 tested against stub CLIs, so it's $0 and nothing can leak. README + docs/WRITEUP.md state the
 limits plainly.

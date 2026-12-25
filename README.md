@@ -137,7 +137,7 @@ HARNESS_TEST_POSTGRES_URL=postgresql+psycopg://harness:harness@localhost:5432/ha
   .venv/bin/python -m pytest                   # ...and PostgreSQL
 ```
 
-CI (GitHub Actions) runs the whole suite on Python 3.9 and 3.12, with Docker and a real
+CI (GitHub Actions) runs the whole suite on Python 3.11 and 3.12 (it also runs on 3.9 locally), with Docker and a real
 Postgres. It also type-checks and builds the dashboard, and smoke-tests the Compose stack.
 CI uses no secrets: the real agents are tested against stub CLIs, so CI costs nothing.
 

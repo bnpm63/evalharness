@@ -1910,7 +1910,8 @@ those. FastAPI serves them from the same origin as the API, so one port and no C
 
 Three jobs run in parallel on fresh Ubuntu machines:
 
-1. **tests**, on Python 3.9 (the oldest supported) and 3.12. A Postgres *service container*
+1. **tests**, on Python 3.11 and 3.12. (The first run used 3.9 and failed at setup: 3.9 is past
+   end of life and GitHub's runners no longer have it. The code still runs on 3.9 locally.) A Postgres *service container*
    starts beside the job, and `HARNESS_TEST_POSTGRES_URL` points the database tests at it.
    The three sandbox images are built first, so a broken Dockerfile fails with its own name.
    Then the whole suite runs, Docker tests included, because the runners have Docker. The
