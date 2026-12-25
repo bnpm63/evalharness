@@ -83,8 +83,10 @@ def run(
 
     failures = 0
     spent = 0.0
+    run_ids = []
     for attempt in range(1, attempts + 1):
         result = run_attempt(loaded, built, sandbox_kind=sandbox, runs_root=runs_root, attempt=attempt, limits=limits)
+        run_ids.append(result.run_id)
         _print_result(result, attempt if attempts > 1 else None)
         if not result.passed:
             failures += 1
@@ -99,6 +101,7 @@ def run(
 
     if spent:
         typer.echo("total cost ${:.4f}".format(spent))
+    _sync_database(runs_root, run_ids)
 
     # A non-zero exit code means "something I ran did not pass", which is what makes this
     # command usable from CI and from a shell script without parsing our output.
@@ -199,6 +202,7 @@ def batch(
     all_results = _read_results(jobs, runs_root)
     summary = summarize(all_results)
     _print_summary(summary, outcome)
+    _sync_database(runs_root, [job.run_id for job in jobs])
 
     if outcome.stopped_reason:
         typer.echo("\nstopped early: {}. Finish it with:\n  python -m harness batch --resume {}".format(
@@ -227,6 +231,63 @@ def batch_exit_code(summary, outcome) -> int:
     if summary["measured"] and summary["passed"] == summary["measured"] and not summary["harness_errors"]:
         return EXIT_ALL_PASSED
     return EXIT_SOME_FAILED
+
+
+def _sync_database(runs_root, run_ids) -> None:
+    from harness.db import sync_if_configured
+    message = sync_if_configured(runs_root, run_ids)
+    if message:
+        typer.echo(message)
+
+
+# --- Phase 7: database and API ----------------------------------------------------------
+
+db_app = typer.Typer(help="The results database (an index over runs/, rebuildable any time).")
+app.add_typer(db_app, name="db")
+
+
+@db_app.command("import")
+def db_import(
+    runs_root: Path = typer.Option(DEFAULT_RUNS_ROOT, "--runs-root"),
+    tasks_dir: Path = typer.Option(Path("tasks"), "--tasks-dir"),
+    database_url: Optional[str] = typer.Option(None, "--database-url", help="Default: $HARNESS_DATABASE_URL, then the Compose Postgres."),
+):
+    """Create the tables if needed, then upsert every task and every runs/*/result.json.
+    Safe to run any number of times."""
+    from harness.db import database_url as resolve, import_runs, import_tasks, init_db, make_engine
+
+    engine = make_engine(database_url)
+    try:
+        init_db(engine)
+    except Exception as exc:   # noqa: BLE001
+        typer.echo("cannot reach the database at {}: {}\nStart it with: docker compose up -d postgres".format(
+            _hide_password(resolve(database_url)), type(exc).__name__), err=True)
+        raise typer.Exit(code=2)
+    tasks = import_tasks(engine, load_all_tasks(tasks_dir))
+    report = import_runs(engine, runs_root)
+    typer.echo("imported {} task(s) and {} run(s) into {}".format(tasks, report.imported, engine.dialect.name))
+    for path, reason in report.skipped:
+        typer.echo("  skipped {}: {}".format(path, reason))
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="127.0.0.1 = this machine only."),
+    port: int = typer.Option(8000, "--port"),
+    database_url: Optional[str] = typer.Option(None, "--database-url"),
+):
+    """Run the REST API (and the dashboard, if it has been built). Docs at /docs."""
+    import uvicorn
+    from harness.api import create_app
+    from harness.db import make_engine
+
+    uvicorn.run(create_app(make_engine(database_url)), host=host, port=port)
+
+
+def _hide_password(url: str) -> str:
+    """postgresql+psycopg://user:secret@host/db -> postgresql+psycopg://user:***@host/db"""
+    import re
+    return re.sub(r"(//[^:/@]+):[^@]*@", r"\1:***@", url)
 
 
 @app.command()

@@ -440,3 +440,15 @@ def test_a_capability_agent_failure_stays_an_agent_error(tiny_task, runs_root):
 
     assert result.status == AGENT_ERROR
     assert result.retryable is False
+
+
+def test_the_model_is_recorded_with_the_result(tiny_task, runs_root):
+    """Comparing agents means comparing models; a result must say which one it was."""
+    from harness.agents import CodexAgent
+
+    class Pinned(DummyAgent):
+        model = "some-model-1"
+
+    assert run_attempt(tiny_task, Pinned(mode="noop"), runs_root=runs_root).model == "some-model-1"
+    assert run_attempt(tiny_task, DummyAgent(mode="noop"), runs_root=runs_root).model is None
+    assert CodexAgent().model == "gpt-6.2-sol"

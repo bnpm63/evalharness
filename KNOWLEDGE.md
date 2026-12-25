@@ -1665,6 +1665,127 @@ budget stop. The hard limit is still the spending cap on the key.
 
 ---
 
+## Phase 7 — Results database and REST API
+
+### What we built
+
+Results now go into **PostgreSQL** through **SQLAlchemy**, and a **FastAPI** server answers
+questions about them: list runs, show one run, and a leaderboard with **pass@k**.
+`docker compose up -d` starts Postgres and the API together, on http://localhost:8000.
+
+### The one rule: files are the source of truth, the database is an index
+
+`runs/<id>/result.json` stays exactly as it was in Phases 1–6. The database is built *from*
+those files, by `harness db import`, and can be deleted and rebuilt any time. I did
+exactly that: `docker compose down -v` deleted the database, `up` re-imported all 80 runs.
+
+Why: a run can never fail because the database is down (the files land first, and the sync
+afterwards never raises). Importing is idempotent, so syncing twice changes nothing. And a
+schema change needs no migration tool: drop the tables and re-import.
+
+### How it works
+
+1. `harness/db.py`: two tables as SQLAlchemy classes, `TaskRow` and `RunRow`. Columns the API
+   filters on (`agent_name`, `model`, `status`, `task_id`, `batch_id`, `started_at`) are
+   indexed. The logs are `deferred()`, so they're only loaded when a single run is opened.
+2. `import_runs()` reads each `result.json` and calls `session.merge()`, an **upsert** keyed
+   on `run_id`. A retried run (same `run_id`, Phase 5) replaces its row instead of adding a
+   second one. A corrupt file is skipped and reported; it doesn't stop the import.
+   `passed` is **recomputed** from status and flags rather than trusted from the file.
+3. After `run` or `batch`, `sync_if_configured()` imports the new runs if
+   `HARNESS_DATABASE_URL` is set. If the database is unreachable it prints a note and
+   carries on.
+4. `harness/stats.py`: `per_agent()` and `per_agent_task()` are SQL `GROUP BY` queries.
+   `pass_at_k()` is the unbiased estimator from the Codex paper.
+5. `harness/api.py`: `create_app(engine)` builds the FastAPI app. Endpoints: `/api/health`,
+   `/api/runs` (filters plus pagination), `/api/runs/{id}`, `/api/tasks` and `/api/stats`.
+   Interactive docs are at `/docs`.
+
+### Key concepts
+
+**ORM (object-relational mapper)**: you write Python classes and SQLAlchemy turns them into
+tables and SQL. The same code runs against Postgres and SQLite.
+
+**Index**: a sorted lookup structure the database keeps beside a table. `WHERE agent_name =
+'codex'` jumps to the matching rows instead of reading every row.
+
+**Upsert**: insert the row, or update it if the key already exists. Here that's what makes
+importing idempotent.
+
+**GROUP BY**: collapse the rows sharing the same values (agent, model, task) into one row
+and count within each group. The database does the counting, not Python.
+
+**pass@k**: the probability that at least one of k attempts passes. With n attempts and c
+passes, `1 − C(n−c, k) / C(n, k)`: one minus the chance that all k picks are failures.
+It's averaged per task, so a task with 10 attempts doesn't outweigh one with 3.
+
+**Dependency injection (FastAPI `Depends`)**: the handler declares "I need a session", and
+FastAPI creates one per request and closes it afterwards, even if the handler raises.
+
+**CORS**: browsers block a page from reading another origin's responses unless the server
+allows it. Only the Vite dev server origin is allowed, and only GET.
+
+**Healthcheck**: Compose runs `pg_isready` every 2 seconds, and the API waits for "healthy",
+not just "started". Postgres takes a few seconds to accept connections.
+
+### Decisions and trade-offs
+
+- **Files first, database second**, rather than writing straight to the DB from the runner.
+  It costs a sync step, but the harness keeps working with no database, and the DB can
+  always be rebuilt.
+- **`create_all`, no Alembic.** Migrations are needed when the data in the DB is the only
+  copy. Here it isn't.
+- **SQLite in tests, Postgres too when available.** SQLite needs no setup. Postgres catches
+  SQL that SQLite accepts and Postgres rejects. Postgres tests use a separate
+  `harness_test` database, and the fixture refuses any database not named `*_test`,
+  because it drops every table.
+- **The API is read-only.** No POST, PUT or DELETE (a test checks for 405). Results come
+  from the CLI. That removes auth, write validation and races between two writers.
+- **Stored `passed` and `blocked` columns**, computed once on import, instead of computing
+  them in SQL from a JSON list of flags, which isn't portable between databases.
+- **Test agents hidden** from the leaderboard by default (`dummy-*`, `cheat-*`).
+- **The harness doesn't run inside Compose.** It starts sandbox containers, so in Compose it
+  would need the Docker socket, which is root on the host.
+- **Ports bound to 127.0.0.1** with dev-only credentials, so nothing off this machine can
+  reach them.
+
+### Bugs found while building it
+
+- An **in-memory SQLite database exists per connection.** The API's worker thread opened a
+  new connection and saw no tables. Fixed with `StaticPool`, which shares one connection.
+- A **stale bad result.** The Phase 4 invalid-key run (scored `failed` before the
+  infrastructure fix) was still in `runs/`. Moved to `runs/quarantine/` rather than deleted.
+- **Results didn't record the model.** Added `model` to `RunResult`. You can't compare
+  agents without knowing which model each run used.
+
+### Likely interview questions
+
+**Q: Why keep JSON files if you have Postgres?**
+The files are the source of truth and the database is an index over them. A run never
+depends on the database being up. Import is an idempotent upsert, so I can rebuild the
+database any time. I tested that by deleting it and re-importing.
+
+**Q: How do you stop a retry being counted twice?**
+The `run_id` is minted before the attempt and reused on retry. It's the file path and the
+primary key, and import is an upsert on it, so a retry replaces its row.
+
+**Q: What's pass@k and why not just the pass rate?**
+Agents are nondeterministic, so one attempt is a sample. pass@k estimates the chance that at
+least one of k attempts passes, using the unbiased formula from the Codex paper. I average
+it per task, so tasks count equally however many attempts each one had.
+
+**Q: Why does the API have no write endpoints?**
+Nothing needs them: results come from the CLI. A read-only API has no auth problem, no
+write validation and no races between writers.
+
+### Explain it yourself
+
+1. Trace `GET /api/runs?agent_name=codex&limit=2` from the HTTP request to the SQL query
+   and back to JSON.
+2. Explain why `harness_error` is left out of the denominator but its cost is still counted.
+
+---
+
 ## Phase sections still to come
 
 _(Added as we complete each phase: What we built · How it works · Key concepts ·

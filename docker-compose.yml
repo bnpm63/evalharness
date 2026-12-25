@@ -1,0 +1,52 @@
+# Local results stack: PostgreSQL + the API (which also serves the dashboard).
+#
+#   docker compose up -d          start both, then open http://localhost:8000
+#   docker compose down           stop (data is kept in the pgdata volume)
+#   docker compose down -v        stop and delete the database (re-import rebuilds it)
+#
+# The harness itself does NOT run in Compose: it needs to start sandbox containers, which
+# would mean handing a container the Docker socket -- i.e. root on the host. It runs on
+# the host as before, and syncs results to this Postgres.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      # Development-only credentials. The port is bound to 127.0.0.1, so nothing outside
+      # this machine can reach the database at all.
+      POSTGRES_USER: harness
+      POSTGRES_PASSWORD: harness
+      POSTGRES_DB: harness
+    ports:
+      - "127.0.0.1:${HARNESS_PG_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # "Started" is not "ready": Postgres takes a few seconds to accept connections.
+    # The healthcheck lets the api service wait for READY rather than racing it.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harness -d harness"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      HARNESS_DATABASE_URL: postgresql+psycopg://harness:harness@postgres:5432/harness
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # Read-only: the API never writes results, it only imports and serves them.
+      - ./runs:/app/runs:ro
+      - ./tasks:/app/tasks:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Import on start, so `docker compose up` alone shows every run on disk.
+    command: ["sh", "-c", "python -m harness db import && python -m harness serve --host 0.0.0.0"]
+
+volumes:
+  pgdata:

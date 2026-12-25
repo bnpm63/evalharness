@@ -81,6 +81,11 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Remove containers left by a hard kill: `.venv/bin/python -m harness cleanup`
 - Batch exit codes: 0 all passed, 1 some failed, 3 stopped by budget, 130 interrupted
 - Cheating agents (prove the checks work): `--agent cheat:<strategy>` or `cheat:<strategy>+solve`; strategies listed in `harness/agents.py` STRATEGIES
+- Start Postgres + API: `docker compose up -d` (API and docs at http://localhost:8000/docs)
+- Import results: `.venv/bin/python -m harness db import` (idempotent; DB rebuildable from `runs/`)
+- Run the API locally: `.venv/bin/python -m harness serve`
+- Auto-sync after run/batch: set `HARNESS_DATABASE_URL=postgresql+psycopg://harness:harness@localhost:5432/harness` in `.env`
+- Postgres tests: `HARNESS_TEST_POSTGRES_URL=postgresql+psycopg://harness:harness@localhost:5432/harness_test .venv/bin/python -m pytest`
 - Task rule: visible/hidden tests must be self-contained (no conftest.py or pytest config); the grader ignores them
 
 ## Rules for secrets and cost

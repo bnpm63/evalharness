@@ -6,10 +6,18 @@ requires-python = ">=3.9"
 dependencies = [
     "pyyaml>=6.0",   # parse task.yaml
     "typer>=0.12",   # CLI (added in Phase 2)
+    # Phase 7: results database and API
+    "sqlalchemy>=2.0",            # ORM: Python classes <-> database tables
+    "psycopg[binary]>=3.1",       # the PostgreSQL driver SQLAlchemy talks through
+    "fastapi>=0.110",             # the REST API
+    "uvicorn>=0.29",              # the server that runs the API
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",   # FastAPI's TestClient calls the API in-process through it
+]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -23,4 +31,7 @@ testpaths = ["tests"]
 # Our task folders contain their own test files, which are fixtures, not our test suite.
 norecursedirs = ["tasks", ".venv", ".git"]
 addopts = "-q"
-markers = ["docker: needs a running Docker daemon"]
+markers = [
+    "docker: needs a running Docker daemon",
+    "postgres: needs a real PostgreSQL (set HARNESS_TEST_POSTGRES_URL)",
+]

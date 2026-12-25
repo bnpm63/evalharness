@@ -269,6 +269,7 @@ def run_attempt(task, agent: Agent, sandbox_kind="local", runs_root=DEFAULT_RUNS
         run_id=run_id,
         task_id=task.id,
         agent_name=agent.name,
+        model=getattr(agent, "model", None),
         status=HARNESS_ERROR,
         attempt=attempt,
         sandbox=sandbox_kind,

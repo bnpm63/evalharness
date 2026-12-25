@@ -144,6 +144,15 @@ Dockerfile**, nothing else changed: that's the Agent interface paying off. Same 
 so same grader. Binary pinned by version **and SHA-256**. Cost = tokens × price table, an
 estimate rounded up. Plugins and web search off (plugins wrote ~1,000 files to `~` per run).
 
+## Database + API (Phase 7)
+
+**Files are the source of truth; Postgres is an index**, rebuilt by `harness db import`
+(an idempotent upsert on `run_id`). Proved it: deleted the DB, re-imported all 80 runs. A
+dead DB never fails a run. SQLAlchemy ORM, indexed filter columns, logs `deferred`. FastAPI
+read-only (no writes, so no auth or races), validated query parameters, CORS only for the dev
+server. **pass@k** = 1 − C(n−c,k)/C(n,k), averaged per task. harness_error out of the
+denominator, but its cost still counted. Tests on SQLite *and* Postgres (`harness_test` only).
+
 ## Vocabulary
 
 **Image** = read-only filesystem template (class). **Container** = running instance
@@ -156,5 +165,5 @@ mode** = one command in, output and an exit code out, no terminal UI.
 
 ## Numbers to remember
 
-247 MB base image, 863 MB agent image · container starts in ~0.3 s · 399 tests · $0 to
+247 MB base image, 863 MB agent image · container starts in ~0.3 s · 469 tests · $0 to
 run the whole suite, including the real-agent path via a stub CLI · zero leaked containers

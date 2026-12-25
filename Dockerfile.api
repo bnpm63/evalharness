@@ -1,0 +1,14 @@
+# The API image: the harness package plus its dependencies. No Docker CLI, no agent CLIs,
+# no tasks baked in (they are mounted read-only by docker-compose.yml).
+FROM python:3.12-slim
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY harness ./harness
+RUN pip install --no-cache-dir .
+
+# Not root: if the API were ever compromised, it is an unprivileged user in a container.
+RUN useradd --create-home --uid 1000 api
+USER api
+EXPOSE 8000
+CMD ["python", "-m", "harness", "serve", "--host", "0.0.0.0"]

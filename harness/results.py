@@ -88,6 +88,7 @@ class RunResult:
     agent_name: str
     status: str
     attempt: int = 1
+    model: str = None        # which model the agent used; None means the CLI's default
     sandbox: str = "local"   # which execution environment this ran in
     batch_id: str = None     # which batch planned this run, so a batch can be resumed
     retries: int = 0         # how many times infrastructure trouble forced a re-run

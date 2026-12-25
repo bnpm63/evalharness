@@ -1,0 +1,11 @@
+# Never send secrets or results into an image build context.
+.env
+.env.*
+!.env.example
+runs/
+.venv/
+.git/
+**/__pycache__/
+**/node_modules/
+dashboard/dist/
+tests/
