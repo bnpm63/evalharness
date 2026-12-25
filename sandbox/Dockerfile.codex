@@ -1,0 +1,59 @@
+# The Codex agent image: the base sandbox plus OpenAI's Codex CLI.
+#
+# Same shape as Dockerfile.agent, for the same reasons: layered on the base, so the grader
+# (Python and pytest 8.4.2) is byte-for-byte the one Claude Code is graded by. Comparing
+# two agents is only fair if the thing doing the measuring is identical for both.
+
+FROM harness-sandbox:0.1
+
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+
+# Pinned version AND pinned checksum. The version answers "which agent produced this
+# score?". The checksum answers "is this the binary I think it is?" -- the file comes from
+# the internet and is about to be handed shell access inside my sandbox, so a swapped or
+# tampered download must fail the build rather than run. Digests from the GitHub release.
+ARG CODEX_VERSION=0.180.0
+ARG CODEX_SHA256_AARCH64=4ed8e88d543f90fb5d695303f739f3ec50a515cf1d8cf04f6c24e3d5c9b7409c
+ARG CODEX_SHA256_X86_64=5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008
+# The code-mode host is a separate helper the CLI spawns. Without it Codex logs "Code Mode
+# is unavailable ... fail closed" and runs with that feature off -- which would mean
+# measuring a weaker agent than the one OpenAI ships. Installed beside the main binary,
+# which is where the CLI looks for it.
+ARG HOST_SHA256_AARCH64=e8bf862489d767f387807ddfd3b1c2c5fd51ecfba38d9fc432a35c83b92590e8
+ARG HOST_SHA256_X86_64=2de8c46ca180946201e04e0ccbdadc595c859b95a4530310ae07b9e6a9636c98
+
+# A statically linked (musl) binary: no Node, no npm, no shared libraries to go missing.
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      aarch64) sha="$CODEX_SHA256_AARCH64"; host_sha="$HOST_SHA256_AARCH64" ;; \
+      x86_64)  sha="$CODEX_SHA256_X86_64";  host_sha="$HOST_SHA256_X86_64" ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    base="https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}"; \
+    mkdir -p /opt/codex; \
+    fetch() { \
+      name="$1"; want="$2"; target="$3"; \
+      curl -fsSL -o "/tmp/${name}.tar.gz" "${base}/${name}-${arch}-unknown-linux-musl.tar.gz"; \
+      echo "${want}  /tmp/${name}.tar.gz" | sha256sum -c -; \
+      tar -xzf "/tmp/${name}.tar.gz" -C /opt/codex; \
+      mv "/opt/codex/${name}-${arch}-unknown-linux-musl" "/opt/codex/${target}"; \
+      chmod 0755 "/opt/codex/${target}"; \
+      rm "/tmp/${name}.tar.gz"; \
+    }; \
+    fetch codex "$sha" codex; \
+    fetch codex-code-mode-host "$host_sha" codex-code-mode-host; \
+    test ! -L /opt/codex/codex-code-mode-host; \
+    # Fail the BUILD, not a run: a real file, and it runs with HOME empty, which is what
+    # the tmpfs over /home/agent makes it at run time. (The lesson from the Claude image.)
+    test ! -L /opt/codex/codex; \
+    HOME=/tmp/empty-home /opt/codex/codex --version
+
+USER agent
+ENV PATH="/opt/codex:${PATH}" \
+    GIT_AUTHOR_NAME=agent GIT_AUTHOR_EMAIL=agent@localhost \
+    GIT_COMMITTER_NAME=agent GIT_COMMITTER_EMAIL=agent@localhost
+WORKDIR /work

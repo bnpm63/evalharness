@@ -66,7 +66,7 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Run harness tests: `.venv/bin/python -m pytest`
 - List tasks: `.venv/bin/python -m harness list`
 - Run a single task: `.venv/bin/python -m harness run --task tasks/fix-off-by-one --agent dummy`
-- Agents available: `dummy` (does nothing), `dummy-solve` (applies the reference fix), `claude-code` (Phase 4)
+- Agents available: `dummy` (does nothing), `dummy-solve` (applies the reference fix), `claude-code` (Phase 4), `codex` (OpenAI)
 - Results land in `runs/<run_id>/` as `result.json`, `agent.log`, `test_output.txt`
 - Build the sandbox image: `.venv/bin/python -m harness build-image`
 - Run inside Docker: add `--sandbox docker` (plus `--memory-mb`, `--cpus`, `--network`)
@@ -74,6 +74,8 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Build the agent image: `.venv/bin/python -m harness build-image --image harness-sandbox-agent:0.1`
 - Real agent (costs money, needs `.env`): `--agent claude-code --sandbox docker-agent --max-cost 0.50`
 - Pin a model: `--agent claude-code:claude-sonnet-5-5`
+- Codex agent (costs money, needs `OPENAI_API_KEY` in `.env`): `--agent codex --sandbox docker-codex --max-cost 0.50`; other model: `--agent codex:gpt-6.3-astra`
+- Build the Codex image: `.venv/bin/python -m harness build-image --image harness-sandbox-codex:0.1`
 - Parallel batch: `.venv/bin/python -m harness batch --agent dummy-solve --attempts 3 --workers 4 --sandbox docker`
 - Resume an interrupted batch: `.venv/bin/python -m harness batch --resume <batch_id>`
 - Remove containers left by a hard kill: `.venv/bin/python -m harness cleanup`

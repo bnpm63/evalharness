@@ -45,6 +45,7 @@ from pathlib import Path
 
 DEFAULT_IMAGE = "harness-sandbox:0.1"          # python + pytest, no network tools
 AGENT_IMAGE = "harness-sandbox-agent:0.1"     # the above plus the Claude Code CLI
+CODEX_IMAGE = "harness-sandbox-codex:0.1"     # the base plus OpenAI's Codex CLI
 DOCKERFILE_DIR = Path(__file__).resolve().parents[1] / "sandbox"
 
 # Which Dockerfile builds which tag, and what it is built on top of. The agent image
@@ -52,6 +53,15 @@ DOCKERFILE_DIR = Path(__file__).resolve().parents[1] / "sandbox"
 IMAGE_RECIPES = {
     DEFAULT_IMAGE: {"dockerfile": "Dockerfile", "base": None},
     AGENT_IMAGE: {"dockerfile": "Dockerfile.agent", "base": DEFAULT_IMAGE},
+    CODEX_IMAGE: {"dockerfile": "Dockerfile.codex", "base": DEFAULT_IMAGE},
+}
+
+# Sandbox kind -> image. One image per agent CLI, all built on the same base, so every
+# agent is graded by byte-for-byte the same Python and pytest.
+SANDBOX_IMAGES = {
+    "docker": DEFAULT_IMAGE,
+    "docker-agent": AGENT_IMAGE,
+    "docker-codex": CODEX_IMAGE,
 }
 WORKDIR = "/work"
 MANAGED_LABEL = "harness.managed=true"
@@ -627,11 +637,11 @@ def build_sandbox(kind="local", label="run", image=DEFAULT_IMAGE, limits=None) -
     if kind == "docker":
         ensure_image(image)
         return DockerSandbox(image=image, limits=limits, label=label)
-    if kind == "docker-agent":
-        ensure_image(AGENT_IMAGE)
-        return DockerSandbox(image=AGENT_IMAGE, limits=limits, label=label)
-    raise ValueError(
-        "unknown sandbox {!r}. Available: local, docker, docker-agent".format(kind))
+    if kind in SANDBOX_IMAGES:
+        ensure_image(SANDBOX_IMAGES[kind])
+        return DockerSandbox(image=SANDBOX_IMAGES[kind], limits=limits, label=label)
+    raise ValueError("unknown sandbox {!r}. Available: local, {}".format(
+        kind, ", ".join(SANDBOX_IMAGES)))
 
 
 def _tar_bytes(host_dir, dest_rel, uid, gid) -> bytes:

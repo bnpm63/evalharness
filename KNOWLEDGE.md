@@ -1578,6 +1578,93 @@ another that the agent's code never touches.
 
 ---
 
+## Phase 6.5 — A second real agent: OpenAI Codex
+
+### What we built
+
+`CodexAgent` in `harness/agents.py` and `sandbox/Dockerfile.codex`. It runs OpenAI's Codex
+CLI headless (`codex exec`) inside the same kind of locked-down container as Claude Code.
+Use it with `--agent codex --sandbox docker-codex`. The runner, grader, integrity checks and
+parallel runner didn't change at all, which is the payoff of the Agent interface from Phase 2.
+
+### How it works
+
+1. `build_agent("codex")` → `CodexAgent(model="gpt-6.2-sol")`. The model is **always pinned**,
+   so a result says which model produced it, and the cost can be worked out.
+2. The CLI guards read `agent.api_key_env` (`OPENAI_API_KEY`) and `agent.required_sandbox`
+   (`docker-codex`) instead of hard-coding Claude's names.
+3. `build_sandbox("docker-codex")` starts the `harness-sandbox-codex:0.1` image. It's built
+   **on the same base image** as everything else, so both agents are graded by the identical
+   Python and pytest (there's a test for that).
+4. `CodexAgent.run` passes the key as `CODEX_API_KEY` at `docker exec` time (the name the
+   CLI reads) and runs `codex exec ... --json -- "<prompt>"`.
+5. `parse_codex_events` reads the JSONL stream (one JSON event per line).
+   `total_usage` sums the token counts from each `turn.completed`, and `estimate_cost`
+   multiplies them by the price table.
+6. Failure is checked three ways: a `turn.failed` event, a non-zero exit, or no completed
+   turn. 401/429/5xx, "not logged in" and quota errors are `infrastructure`, which becomes
+   `harness_error`, so they stay out of the pass rate.
+
+### Key concepts
+
+**JSONL**: JSON Lines, one JSON object per line. Good for a stream of events because each
+line can be parsed as soon as it arrives, and a broken line doesn't spoil the rest.
+
+**Checksum pinning**: the Dockerfile stores the SHA-256 of the exact binary it expects, and
+`sha256sum -c` fails the build if the download differs. The version number says which agent
+it is; the checksum proves the file is that one and not a swapped or tampered copy.
+
+**Statically linked binary (musl)**: everything the program needs is compiled in, so no
+Node, npm or shared libraries are needed in the image.
+
+### Decisions and trade-offs
+
+- **Cost is an estimate.** Codex reports tokens, not dollars, so I multiply by a price table
+  in the code. Both choices err on the high side, because cost is used to stop a batch:
+  cached input is charged at the full input price, and an unknown model gets *no* cost
+  rather than a made-up one. The prices are from third-party lists, so check them.
+- **Plugins, apps and web search are switched off.** Plugins downloaded about 1,000 files
+  into `~` on every start (found by listing what one run wrote outside `/work`): noise for
+  the integrity checks, different from run to run, and could fill the 32 MB home tmpfs.
+  Web search is off so it measures coding, not searching.
+- **Codex's own sandbox is bypassed** (`--dangerously-bypass-approvals-and-sandbox`). It
+  needs Linux privileges the container has deliberately dropped, and its help text says the
+  flag is for "environments that are externally sandboxed", which is exactly what Phase 3
+  built. Same reasoning as Claude's skip-permissions flag.
+- **The code-mode helper is installed too.** Without `codex-code-mode-host`, the CLI logs
+  "Code Mode is unavailable" and runs with that feature off. Leaving it out would
+  measure a weaker agent than the one OpenAI ships.
+- **An API key, not "Sign in with ChatGPT".** The login is interactive and every container
+  is thrown away after one attempt, so it would have to log in every time.
+- **Known gap:** the CLI tries to send telemetry (Statsig) to OpenAI. With the network on
+  for the API, that goes out too. It's the same "network on means anything can leave"
+  trade-off as Phase 4, and an egress proxy is still the real fix.
+
+### Likely interview questions
+
+**Q: How hard was it to add a second agent?**
+One class and one Dockerfile. The runner only knows `agent.run(sandbox, prompt, timeout)`.
+The only shared code I touched was the CLI's guards, which had Claude's key name and image
+hard-coded. They now ask the agent which key and image it needs.
+
+**Q: How do you compare Claude and Codex fairly?**
+Same tasks, same prompt, same container limits, and the same grader: both images are built
+on one base, and a test checks the pytest version is identical. Each model is pinned and
+recorded. And infrastructure failures (bad key, rate limit) are kept out of both pass rates.
+
+**Q: How do you know the cost?**
+For Claude, the CLI reports dollars. For Codex it reports tokens, so I multiply by a price
+table and label it an estimate, rounding the uncertain parts upward because it's used as a
+budget stop. The hard limit is still the spending cap on the key.
+
+### Explain it yourself
+
+1. Walk through what happens, event by event, when Codex runs with a wrong API key, and why
+   that ends as `harness_error` rather than `failed`.
+2. Explain why the Codex image pins a checksum as well as a version.
+
+---
+
 ## Phase sections still to come
 
 _(Added as we complete each phase: What we built · How it works · Key concepts ·

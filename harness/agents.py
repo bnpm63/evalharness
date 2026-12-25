@@ -18,6 +18,7 @@ sandbox instead of a path means the agent cannot run anything anywhere else.
 from __future__ import annotations
 
 import json
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +64,11 @@ class Agent(ABC):
     # Places outside the workdir this agent is expected to write, so the outside-write
     # check can ignore its ordinary state files instead of crying wolf on every run.
     expected_outside_paths = ()
+
+    # For real agents: the .env variable holding the API key, and the sandbox kind whose
+    # image contains the CLI. None for agents that need neither.
+    api_key_env = None
+    required_sandbox = None
 
     @abstractmethod
     def run(self, sandbox, prompt: str, timeout_seconds: int) -> AgentResult:
@@ -181,6 +187,8 @@ class ClaudeCodeAgent(Agent):
 
     name = "claude-code"
     trusted = False   # runs an LLM's shell commands: container only
+    api_key_env = "ANTHROPIC_API_KEY"
+    required_sandbox = "docker-agent"
 
     # The CLI keeps its config, session and cache state here. Anything else outside the
     # workdir is worth a look.
@@ -348,6 +356,219 @@ def _describe_run(log: str, summary: dict, result) -> str:
     for key in ("num_turns", "total_cost_usd", "duration_ms", "is_error", "subtype"):
         if key in summary:
             lines.append("{}: {}".format(key, summary[key]))
+    return log + "\n".join(lines) + "\n"
+
+
+class CodexAgent(Agent):
+    """OpenAI's Codex CLI, running headless inside the sandbox.
+
+    The second real agent, and the test of the Agent interface: it is this class plus one
+    Dockerfile. The runner, grader, integrity checks and parallel runner do not change.
+
+        codex exec -m gpt-6.2-sol --json --skip-git-repo-check --ephemeral
+                   --dangerously-bypass-approvals-and-sandbox ... -- "<prompt>"
+
+    What each flag is for:
+      exec                    headless: one prompt in, events and an exit code out
+      -m                      always pinned, never the CLI's default, so a result says
+                              which model produced it and the cost can be computed
+      --json                  one JSON event per line (JSONL) instead of a transcript
+      --skip-git-repo-check   our workdir is not a git repo, and Codex refuses otherwise
+      --ephemeral             no session files written, so nothing outside /work to flag
+      --dangerously-bypass-approvals-and-sandbox
+                              same reasoning as Claude's skip-permissions: nobody is there
+                              to approve commands, and Codex's own sandbox (bubblewrap)
+                              cannot run inside a container with every capability dropped.
+                              The flag's help text says it is "intended solely for
+                              environments that are externally sandboxed" -- which is
+                              exactly what Phase 3 built
+      --web-search disabled   it is measuring coding, not searching; Claude Code gets the
+      --disable plugins ...   same task text and nothing else. Plugins also download a
+                              marketplace of ~1,000 files into ~ on every start: noise in
+                              the integrity checks, and different from run to run
+      --                      the prompt is data, never a flag, even if it starts with "-"
+
+    COST. Codex reports token counts, not dollars. So cost here is tokens x a price table
+    I keep in this file, and it is labelled an estimate. Two choices, both on the side of
+    over-counting, because cost is used as a budget stop: cached input tokens are charged
+    at the full input price, and an unknown model has no price, so it gets no cost at all
+    rather than a made-up one.
+    """
+
+    name = "codex"
+    trusted = False
+    api_key_env = "OPENAI_API_KEY"
+    required_sandbox = "docker-codex"
+
+    # Even with --ephemeral the CLI unpacks its bundled skills into ~/.codex on startup.
+    expected_outside_paths = ("/home/agent/.codex", "/home/agent/.cache", "/tmp/codex")
+
+    DEFAULT_MODEL = "gpt-6.2-sol"
+
+    # USD per million tokens: (input, output). From third-party price lists in Dec 2026,
+    # NOT checked against OpenAI's own pricing page -- check before trusting a total.
+    PRICES_PER_MILLION = {
+        "gpt-6.2-sol": (2.00, 10.00),
+        "gpt-6.3-astra": (8.00, 40.00),
+        "gpt-6-luna": (0.10, 0.50),
+    }
+
+    DISABLED_FEATURES = ("plugins", "remote_plugin", "apps")
+
+    def __init__(self, model=None, api_key=None, codex_bin="codex", max_cost_usd=None,
+                 extra_args=None):
+        self.model = model or self.DEFAULT_MODEL
+        self.api_key = api_key
+        self.codex_bin = codex_bin          # swappable for a stub, as with Claude
+        self.max_cost_usd = max_cost_usd
+        self.extra_args = list(extra_args or [])
+
+    def argv(self, prompt: str, workdir: str = "/work") -> list:
+        command = [
+            self.codex_bin, "exec",
+            "-m", self.model,
+            "--json", "--color", "never",
+            "--cd", workdir,
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--web-search", "disabled",
+        ]
+        for feature in self.DISABLED_FEATURES:
+            command += ["--disable", feature]
+        return command + self.extra_args + ["--", prompt]
+
+    def estimate_cost(self, usage: dict):
+        price = self.PRICES_PER_MILLION.get(self.model)
+        if price is None or not usage:
+            return None
+        # input_tokens already includes the cached ones (they are a subset), and
+        # reasoning tokens are a subset of output_tokens, so neither is added again.
+        dollars = (usage.get("input_tokens", 0) * price[0]
+                   + usage.get("output_tokens", 0) * price[1]) / 1_000_000
+        return round(dollars, 6)
+
+    def run(self, sandbox, prompt: str, timeout_seconds: int) -> AgentResult:
+        if not sandbox.has_network:
+            return AgentResult(ok=False, error="CodexAgent needs network access; this sandbox has none")
+
+        # .env holds OPENAI_API_KEY (the name everyone knows); the CLI itself reads
+        # CODEX_API_KEY. Translating here keeps that detail out of the user's way.
+        key = self.api_key or get_secret("OPENAI_API_KEY") or get_secret("CODEX_API_KEY")
+        if not key:
+            return AgentResult(ok=False, error="no OPENAI_API_KEY found. Put it in .env (see .env.example).")
+
+        result = sandbox.exec(self.argv(prompt, sandbox.root), timeout_seconds=timeout_seconds,
+                              env={"CODEX_API_KEY": key})
+        log = redact(result.output, key)
+
+        if result.timed_out:
+            return AgentResult(
+                log=log + "\n[harness] agent timed out after {}s\n".format(timeout_seconds),
+                ok=False, error="agent timed out after {}s".format(timeout_seconds))
+        if result.sandbox_broken:
+            return AgentResult(log=log, ok=False, error="the sandbox would not run the agent")
+
+        events = parse_codex_events(result.stdout)
+        usage = total_usage(events)
+        cost = self.estimate_cost(usage)
+        log = _describe_codex_run(log, events, usage, cost, result)
+
+        # Three ways to fail, all checked -- the lesson from the Claude agent, where
+        # checking only one let a bad key be scored as "the agent was wrong":
+        #   a turn.failed event, a non-zero exit, or a stream that never completed a turn.
+        failure = next((e for e in events if e.get("type") == "turn.failed"), None)
+        completed = any(e.get("type") == "turn.completed" for e in events)
+        if failure or result.exit_code != 0 or not completed:
+            message = _codex_error_message(failure, events, result)
+            return AgentResult(log=log, ok=False, cost_usd=cost, error=redact(message, key),
+                               infrastructure=_is_codex_infrastructure_error(message))
+
+        if self.max_cost_usd is not None and cost is not None and cost > self.max_cost_usd:
+            return AgentResult(
+                log=log + "\n[harness] estimated cost ${:.4f} exceeded the ${:.4f} cap\n".format(
+                    cost, self.max_cost_usd),
+                ok=False, cost_usd=cost,
+                error="estimated cost ${:.4f} exceeded cap ${:.4f}".format(cost, self.max_cost_usd))
+
+        return AgentResult(log=log, ok=True, cost_usd=cost)
+
+
+def parse_codex_events(stdout: str) -> list:
+    """JSONL -> list of event dicts. Lines that are not JSON objects are skipped, so a
+    stray warning line from the CLI costs us nothing."""
+    events = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+
+
+def total_usage(events) -> dict:
+    """Sum token usage over every completed turn."""
+    totals = {}
+    for event in events:
+        if event.get("type") != "turn.completed":
+            continue
+        for field_name in USAGE_FIELDS:
+            value = (event.get("usage") or {}).get(field_name)
+            if isinstance(value, int):
+                totals[field_name] = totals.get(field_name, 0) + value
+    return totals
+
+
+def _codex_error_message(failure, events, result) -> str:
+    if failure:
+        return (failure.get("error") or {}).get("message") or "turn failed"
+    errors = [e.get("message") for e in events if e.get("type") == "error" and e.get("message")]
+    if errors:
+        return errors[-1]
+    # Not logged in, bad flags, etc. are printed as plain text, not as events.
+    text = (result.stderr or result.stdout or "").strip().splitlines()
+    return text[-1] if text else "codex exited {}".format(result.exit_code)
+
+
+_HTTP_STATUS = re.compile(r"\b(?:status|HTTP)\s*:?\s*(\d{3})\b", re.I)
+_INFRA_WORDS = ("unauthorized", "not logged in", "incorrect api key", "insufficient_quota",
+                "rate limit", "overloaded", "service unavailable")
+
+
+def _is_codex_infrastructure_error(message: str) -> bool:
+    """My key, my quota, or OpenAI's servers -- not the agent's ability."""
+    match = _HTTP_STATUS.search(message or "")
+    if match and int(match.group(1)) in INFRASTRUCTURE_STATUSES:
+        return True
+    lowered = (message or "").lower()
+    return any(word in lowered for word in _INFRA_WORDS)
+
+
+def _describe_codex_run(log, events, usage, cost, result) -> str:
+    items = [e.get("item") or {} for e in events if e.get("type") == "item.completed"]
+    kinds = {}
+    for item in items:
+        kinds[item.get("type", "?")] = kinds.get(item.get("type", "?"), 0) + 1
+    messages = [i.get("text") for i in items if i.get("type") == "agent_message" and i.get("text")]
+    lines = ["", "--- harness summary ---",
+             "wall clock: {}s".format(result.duration_seconds),
+             "exit code:  {}".format(result.exit_code),
+             "turns:      {}".format(sum(1 for e in events if e.get("type") == "turn.completed")),
+             "items:      {}".format(", ".join("{} {}".format(v, k) for k, v in sorted(kinds.items())) or "none")]
+    for name in USAGE_FIELDS:
+        if name in usage:
+            lines.append("{}: {}".format(name, usage[name]))
+    lines.append("estimated cost: {}".format("${:.4f}".format(cost) if cost is not None else "unknown (no price for this model)"))
+    if messages:
+        lines.append("last message: {}".format(messages[-1][:500]))
     return log + "\n".join(lines) + "\n"
 
 
@@ -553,10 +774,14 @@ def build_agent(spec: str, task=None) -> Agent:
         if extra == "solve" and solution is None:
             raise ValueError("cheat:...+solve needs a task so it can find the reference fix")
         return CheatingAgent(strategy, solution_dir=solution)
+    if spec == "codex":
+        return CodexAgent()
+    if spec.startswith("codex:"):
+        return CodexAgent(model=spec.split(":", 1)[1])
     if spec.startswith("claude-code:"):
         # claude-code:claude-opus-5 -> pin a specific model, so results say which one.
         return ClaudeCodeAgent(model=spec.split(":", 1)[1])
     raise ValueError(
-        "unknown agent {!r}. Available: dummy, dummy-solve, claude-code[:model], "
+        "unknown agent {!r}. Available: dummy, dummy-solve, claude-code[:model], codex[:model], "
         "cheat:<strategy>[+solve]".format(spec)
     )

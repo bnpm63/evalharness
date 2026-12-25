@@ -373,3 +373,24 @@ def test_an_honest_run_has_no_flag_lines(runs_root):
 
     assert "PASS passed" in result.stdout
     assert "FLAG" not in result.stdout
+
+
+# --- codex ------------------------------------------------------------------------------
+
+def test_codex_is_refused_in_the_claude_image(tiny_task, runs_root):
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "codex",
+                                 "--sandbox", "docker-agent", "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 2
+    assert "Use --sandbox docker-codex" in result.output
+
+
+def test_codex_asks_for_the_openai_key(tiny_task, runs_root, tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["run", "--task", str(tiny_task.path), "--agent", "codex",
+                                 "--sandbox", "docker-codex", "--runs-root", str(runs_root)])
+
+    assert result.exit_code == 2
+    assert "no OPENAI_API_KEY" in result.output

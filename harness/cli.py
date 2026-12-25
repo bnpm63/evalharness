@@ -53,7 +53,7 @@ def run(
     task: Path = typer.Option(..., "--task", help="Path to a task folder."),
     agent: str = typer.Option("dummy", "--agent", help="dummy | dummy-solve | claude-code"),
     attempts: int = typer.Option(1, "--attempts", min=1, help="Run the task this many times."),
-    sandbox: str = typer.Option("local", "--sandbox", help="local | docker | docker-agent (adds the Claude Code CLI)."),
+    sandbox: str = typer.Option("local", "--sandbox", help="local | docker | docker-agent (Claude Code CLI) | docker-codex (Codex CLI)."),
     memory_mb: int = typer.Option(512, "--memory-mb", help="Container memory ceiling."),
     cpus: float = typer.Option(1.0, "--cpus", help="Container CPU quota."),
     network: bool = typer.Option(False, "--network/--no-network", help="Give the container network access (Phase 4)."),
@@ -112,7 +112,7 @@ def batch(
     agent: str = typer.Option("dummy", "--agent", help="dummy | dummy-solve | claude-code[:model]"),
     attempts: int = typer.Option(1, "--attempts", min=1, help="Attempts per task (for pass@k)."),
     workers: int = typer.Option(2, "--workers", min=1, help="How many attempts run at once."),
-    sandbox: str = typer.Option("local", "--sandbox", help="local | docker | docker-agent"),
+    sandbox: str = typer.Option("local", "--sandbox", help="local | docker | docker-agent | docker-codex"),
     max_retries: int = typer.Option(2, "--max-retries", min=0, help="Retries for harness errors only."),
     timeout: int = typer.Option(None, "--timeout", min=1, help="Cap every task's timeout (seconds)."),
     memory_mb: int = typer.Option(512, "--memory-mb", help="Container memory ceiling, per worker."),
@@ -325,8 +325,9 @@ def _warn_about_money(agent, attempts) -> None:
     """A real agent costs real money; say so before it does, not after."""
     if agent.trusted:
         return
-    if not get_secret("ANTHROPIC_API_KEY"):
-        typer.echo("no ANTHROPIC_API_KEY found: put it in .env (see .env.example).", err=True)
+    key_name = agent.api_key_env or "ANTHROPIC_API_KEY"
+    if not get_secret(key_name):
+        typer.echo("no {} found: put it in .env (see .env.example).".format(key_name), err=True)
         raise typer.Exit(code=2)
     typer.echo("$ this run calls a paid API, {} attempt(s).".format(attempts))
 
@@ -341,17 +342,18 @@ def _check_sandbox_is_safe_enough(agent, sandbox_kind) -> None:
     """
     if agent.trusted:
         return
+    needed = agent.required_sandbox or "docker-agent"
     if sandbox_kind == "local":
         typer.echo(
             "refusing to run {} in the local sandbox: it executes commands we did not write.\n"
-            "Use --sandbox docker-agent.".format(agent.name),
+            "Use --sandbox {}.".format(agent.name, needed),
             err=True,
         )
         raise typer.Exit(code=2)
-    if sandbox_kind == "docker":
+    if sandbox_kind != needed:
         typer.echo(
-            "{} needs the agent image, which has the Claude Code CLI in it.\n"
-            "Use --sandbox docker-agent.".format(agent.name),
+            "{} needs the agent image that has its CLI in it.\n"
+            "Use --sandbox {}.".format(agent.name, needed),
             err=True,
         )
         raise typer.Exit(code=2)

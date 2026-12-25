@@ -137,6 +137,13 @@ Counting tests ≠ strictness. Fixed the task, added a test that hard-coding can
 **Honest limit:** the agent's code runs inside the grading process, so a determined adversary
 can lie to it. Real fix: an out-of-process oracle.
 
+## Second agent: Codex
+
+`--agent codex --sandbox docker-codex` (model pinned to `gpt-6.2-sol`). **One class + one
+Dockerfile**, nothing else changed: that's the Agent interface paying off. Same base image,
+so same grader. Binary pinned by version **and SHA-256**. Cost = tokens × price table, an
+estimate rounded up. Plugins and web search off (plugins wrote ~1,000 files to `~` per run).
+
 ## Vocabulary
 
 **Image** = read-only filesystem template (class). **Container** = running instance
@@ -149,5 +156,5 @@ mode** = one command in, output and an exit code out, no terminal UI.
 
 ## Numbers to remember
 
-247 MB base image, 863 MB agent image · container starts in ~0.3 s · 371 tests · $0 to
+247 MB base image, 863 MB agent image · container starts in ~0.3 s · 399 tests · $0 to
 run the whole suite, including the real-agent path via a stub CLI · zero leaked containers
