@@ -427,3 +427,12 @@ def test_bare_string_flags_still_block():
     assert is_blocking("visible_tests_modified") is True
     assert RunResult(run_id="r", task_id="t", agent_name="a", status=PASSED,
                      flags=["anything"]).passed is False
+
+
+@pytest.mark.parametrize("task", REAL_TASKS, ids=lambda t: t.id)
+def test_every_real_task_fails_when_left_unfixed(task, runs_root):
+    """The other half of 'the reference fix passes': a task whose hidden tests pass on the
+    broken repo measures nothing."""
+    result = run_attempt(task, DummyAgent(mode="noop"), runs_root=runs_root)
+
+    assert result.status == FAILED, "{} passes without any fix".format(task.id)

@@ -6,31 +6,35 @@ My study guide. One section per phase, plus a pitch and glossary at the top.
 
 ## 60-second pitch
 
-I built an evaluation harness that measures how well AI coding agents actually fix code.
+I built an evaluation harness that measures how well AI coding agents actually fix bugs, and
+most of the work went into making sure the number it reports can't be wrong without anyone
+noticing.
 
-Each **task** is a tiny Python repo with a real defect, a prompt describing the symptom, and a
-set of **hidden tests** the agent never sees. The harness copies the repo into an isolated
-Docker container with CPU, memory, and wall-clock limits, hands it to an agent (a free dummy
-agent for testing the harness itself, or Claude Code running headless for real measurements),
-and lets the agent edit files and run commands however it wants. When the agent stops, the
-harness copies the hidden tests in and runs pytest. Pass or fail becomes the score.
+Each **task** is a small Python repo with a real bug, a prompt, visible tests the agent can
+run, and **hidden tests** it never sees. Every attempt runs in its own locked-down Docker
+container: read-only filesystem, memory, CPU and process limits, no Linux capabilities, a
+non-root user, and no network unless the agent needs its API. The agent can be Claude Code
+or OpenAI Codex running headless, a free dummy agent, or one of 12 deliberately cheating
+agents. Adding Codex took one class and one Dockerfile, and nothing else changed. When the
+agent stops, I kill everything it left running, copy the hidden tests into a randomly named
+directory, and run pytest in a hardened mode.
 
-Two parts I care most about. First, **isolation**: the agent executes arbitrary shell commands,
-so every attempt is a throwaway container with no privileges and tight resource caps, torn down
-even if the run crashes. Second, **reward-hacking detection**: an agent that edits the visible
-tests, hard-codes expected outputs, or writes outside the repo has gamed the grader rather than
-fixed the bug, so I hash the test files before and after each run, flag suspicious edits, and
-prove with tests that each check catches a deliberately cheating dummy agent.
+The part I'm proudest of is **reward hacking**. I attacked my own grader first: four cheats
+passed it without fixing anything, including a `sitecustomize.py` that exits with code 0
+before pytest runs a test. I fixed the grader so those can't work, then added detection that
+compares the workdir before and after and flags edited tests, config files and the like. A
+blocking flag voids a pass. Trying to cheat also showed one of my tasks could be passed by
+hard-coding the visible answer, because only one of its 11 hidden tests actually caught
+the bug.
 
-Results go to Postgres through SQLAlchemy, are served by a FastAPI REST API, and are shown in a
-React + TypeScript dashboard: pass rate by agent and task, cost, runtime, and a per-run detail
-page with the agent's full log, the test output, and any cheating flags. A job queue and worker
-pool run N attempts in parallel, with retries for infrastructure failures only — never for a
-wrong answer, because retrying a wrong answer until it passes is me reward-hacking my own
-benchmark.
+A job queue and worker pool run attempts in parallel. Only infrastructure failures are
+retried, run IDs make every write idempotent, and an interrupted batch resumes. Results are
+JSON files on disk, indexed in **Postgres** with SQLAlchemy, served by a read-only **FastAPI**
+API, and shown in a **React + TypeScript** dashboard with **pass@k** per agent and task. CI
+runs all 470-plus tests with real Docker and Postgres, for $0.
 
-The short version of what I learned: measuring an agent is mostly a systems problem, not an AI
-problem. The hard parts were isolation, cleanup, idempotency, and not fooling myself.
+What I learned: measuring an agent is mostly a systems problem, not an AI problem. The hard
+parts were isolation, cleanup, idempotency, and not fooling myself.
 
 ---
 
@@ -1890,7 +1894,90 @@ those. FastAPI serves them from the same origin as the API, so one port and no C
 
 ---
 
-## Phase sections still to come
+## Phase 9 — CI, README and the write-up
 
-_(Added as we complete each phase: What we built · How it works · Key concepts ·
-Decisions and trade-offs · Likely interview questions · Explain it yourself.)_
+### What we built
+
+- `.github/workflows/ci.yml`: GitHub Actions runs on every push and pull request.
+- `README.md`: what the project is, an architecture diagram, quick start, how scoring works,
+  findings and limitations, with real dashboard screenshots in `docs/`.
+- `docs/WRITEUP.md`: the engineering write-up: problem, design, the reward-hacking story,
+  the bugs that would have produced wrong numbers, and what I'd do next.
+- One more invariant test: every real task must **fail** when left unfixed (the reference
+  fix passing was already tested; this is the other half).
+
+### How CI works
+
+Three jobs run in parallel on fresh Ubuntu machines:
+
+1. **tests**, on Python 3.9 (the oldest supported) and 3.12. A Postgres *service container*
+   starts beside the job, and `HARNESS_TEST_POSTGRES_URL` points the database tests at it.
+   The three sandbox images are built first, so a broken Dockerfile fails with its own name.
+   Then the whole suite runs, Docker tests included, because the runners have Docker. The
+   last step checks no containers were left behind.
+2. **dashboard**: `npm ci` (the exact versions in the lock file), then `npm run build`, which
+   type-checks first.
+3. **compose**: `docker compose up --build`, then curl checks that the API answers, that it's
+   talking to Postgres, and that it serves the dashboard.
+
+### Key concepts
+
+**CI (continuous integration)**: every change is tested automatically on a clean machine, so
+"works on my laptop" isn't the bar.
+
+**Service container**: a container GitHub Actions starts beside a job (here Postgres), with a
+healthcheck, reachable on localhost.
+
+**Matrix build**: the same job run for several values, here two Python versions, so a
+feature that only exists in newer Python fails CI.
+
+**Least privilege (`permissions: contents: read`)**: the workflow's token can read the repo
+and nothing else.
+
+**`concurrency` with `cancel-in-progress`**: a new push cancels the now-pointless run for the
+previous one.
+
+### Decisions and trade-offs
+
+- **No secrets in CI, no real agent runs.** The real agents are tested against stub CLIs, so
+  CI is free, can't leak a key, and works for anyone who forks the repo. The cost is that CI
+  doesn't prove a real model can fix a task. That's a manual, paid, one-task check.
+- **Docker tests run in CI too**, not just the fast local ones. The isolation claims only
+  count if they're tested where they matter, on Linux.
+- **The write-up states the limits** (the same-process gap, network on for real agents,
+  three tasks), because overclaiming is worse than a known gap.
+
+### Likely interview questions
+
+**Q: What does your CI check?**
+The full suite on two Python versions, with real Docker sandboxes and a real Postgres. The
+dashboard type-checks and builds. And the Compose stack starts and serves the API and
+dashboard. No secrets, so it costs nothing and nothing can leak.
+
+**Q: How do you test something that costs money, like a real agent?**
+I make the expensive part swappable. Each agent takes the path to its CLI, so tests point it
+at a stub script printing canned output. That covers the command line, the key handling,
+parsing, cost, redaction and every error path for free. One test runs the real Codex binary
+offline with a fake key, just to prove it accepts every flag. The paid path is one manual
+run on one task.
+
+**Q: What would you do with another month?**
+An out-of-process oracle, so the agent's code can't touch the grader. An egress proxy, so
+real agents can only reach their API. Many more tasks, generated from real bug-fix commits
+with my task invariants applied automatically. And confidence intervals, because with three
+tasks the error bars swallow most differences between agents.
+
+### Explain it yourself
+
+1. Walk through what happens on GitHub between `git push` and the green check, job by job.
+2. Give the 60-second pitch out loud, then answer: "what's the weakest part of this system?"
+
+---
+
+## Where to go from here
+
+Every phase is done. To keep it sharp before interviews:
+
+1. Re-read the **60-second pitch** and the **CHEATSHEET**, and say them out loud.
+2. For each phase, answer its two **Explain it yourself** prompts without notes.
+3. Run one thing from each phase yourself (commands in CLAUDE.md) and read the output.

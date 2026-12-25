@@ -88,6 +88,7 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Everything in one: `docker compose up -d --build`, then http://localhost:8000
 - Auto-sync after run/batch: set `HARNESS_DATABASE_URL=postgresql+psycopg://harness:harness@localhost:5432/harness` in `.env`
 - Postgres tests: `HARNESS_TEST_POSTGRES_URL=postgresql+psycopg://harness:harness@localhost:5432/harness_test .venv/bin/python -m pytest`
+- CI: `.github/workflows/ci.yml` (tests on 3.9 + 3.12 with Docker and Postgres, dashboard build, Compose smoke test; no secrets)
 - Task rule: visible/hidden tests must be self-contained (no conftest.py or pytest config); the grader ignores them
 
 ## Rules for secrets and cost

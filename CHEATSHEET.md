@@ -46,8 +46,8 @@ Step 4's position is the benchmark's integrity. Step 5's teardown is in a `final
    design, so everything inside is disposable and everything outside unreachable.
 8. **Execution is an interface** (`LocalSandbox` fast/unsafe, `DockerSandbox` safe) with a
    fixture that runs the key tests in both, so they cannot drift.
-9. **`DummyAgent` carries the test suite** — free, instant, deterministic, so 178 tests
-   cost $0 and run in seconds.
+9. **`DummyAgent` carries the test suite** — free, instant, deterministic, so all 474 tests
+   cost $0 (about 2.5 minutes with the Docker ones, seconds without).
 
 ## Docker flags, ranked by what they protect
 
@@ -162,6 +162,13 @@ per-agent bars, agent × task heatmap. One validated blue ramp, dark mode as its
 status = icon + word, unknown ≠ 0%. Multi-stage Docker build: FastAPI serves the files, one
 port, no CORS.
 
+## CI and write-up (Phase 9)
+
+GitHub Actions: the suite on Python 3.9 + 3.12 with **real Docker + a Postgres service
+container**, dashboard type-check and build, Compose smoke test. **No secrets**: real agents are
+tested against stub CLIs, so it's $0 and nothing can leak. README + docs/WRITEUP.md state the
+limits plainly.
+
 ## Vocabulary
 
 **Image** = read-only filesystem template (class). **Container** = running instance
@@ -174,5 +181,5 @@ mode** = one command in, output and an exit code out, no terminal UI.
 
 ## Numbers to remember
 
-247 MB base image, 863 MB agent image · container starts in ~0.3 s · 469 tests · $0 to
+247 MB base image, 863 MB agent image · container starts in ~0.3 s · 474 tests · $0 to
 run the whole suite, including the real-agent path via a stub CLI · zero leaked containers

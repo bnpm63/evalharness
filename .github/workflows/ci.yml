@@ -1,0 +1,111 @@
+# Continuous integration: every push and pull request runs the whole test suite, the
+# dashboard build and a Compose smoke test. No secrets are used and no real agent runs:
+# the paid path is covered by stub CLIs, so CI costs $0 and a fork can run it too.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch cancels the run it makes obsolete.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege: the jobs only read the repository.
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Python ${{ matrix.python }} (local + Docker sandboxes, SQLite + Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version pyproject.toml allows, and a current one.
+        python: ["3.9", "3.12"]
+
+    # A real PostgreSQL for the database tests, so CI checks what SQLite alone would miss.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: harness
+          POSTGRES_PASSWORD: harness
+          POSTGRES_DB: harness_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U harness -d harness_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+
+    env:
+      HARNESS_TEST_POSTGRES_URL: postgresql+psycopg://harness:harness@localhost:5432/harness_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+
+      # Built up front so a broken Dockerfile fails here, by name, instead of inside a test.
+      # The runners have Docker, so every docker-marked test runs too.
+      - name: Build sandbox images
+        run: |
+          python -m harness build-image
+          python -m harness build-image --image harness-sandbox-agent:0.1
+          python -m harness build-image --image harness-sandbox-codex:0.1
+
+      - name: Test
+        run: python -m pytest -rs   # -q is already in pyproject.toml; -rs lists any skips
+
+      - name: No containers left behind
+        run: test -z "$(docker ps -aq --filter label=harness.managed=true)"
+
+  dashboard:
+    name: Dashboard type-check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci --no-fund --no-audit
+      - run: npm run build
+
+  compose:
+    name: Compose smoke test (Postgres + API + dashboard)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the stack
+        run: |
+          mkdir -p runs
+          docker compose up -d --build
+      - name: API answers, from Postgres, and serves the dashboard
+        run: |
+          for i in $(seq 1 60); do curl -fs localhost:8000/api/health && break; sleep 2; done
+          curl -fs localhost:8000/api/health | grep -q '"database":"postgresql"'
+          curl -fs localhost:8000/api/tasks | grep -q fix-off-by-one
+          curl -fs localhost:8000/ | grep -q '<div id="root">'
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Stop
+        if: always()
+        run: docker compose down -v
