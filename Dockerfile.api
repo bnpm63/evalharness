@@ -1,11 +1,23 @@
-# The API image: the harness package plus its dependencies. No Docker CLI, no agent CLIs,
-# no tasks baked in (they are mounted read-only by docker-compose.yml).
-FROM python:3.12-slim
+# The API image: the harness package, its dependencies, and the built dashboard.
+# No Docker CLI, no agent CLIs, no tasks or results baked in (mounted read-only by
+# docker-compose.yml). Two stages: Node builds the dashboard, then only the built files
+# are copied into the Python image -- Node and node_modules never ship.
 
+FROM node:22-alpine AS dashboard
+WORKDIR /dashboard
+COPY dashboard/package.json dashboard/package-lock.json ./
+# npm ci installs exactly what package-lock.json says: the same versions every build.
+RUN npm ci --no-fund --no-audit
+COPY dashboard/ ./
+RUN npm run build
+
+FROM python:3.12-slim
 WORKDIR /app
 COPY pyproject.toml ./
 COPY harness ./harness
 RUN pip install --no-cache-dir .
+COPY --from=dashboard /dashboard/dist ./dashboard
+ENV HARNESS_DASHBOARD_DIR=/app/dashboard
 
 # Not root: if the API were ever compromised, it is an unprivileged user in a container.
 RUN useradd --create-home --uid 1000 api

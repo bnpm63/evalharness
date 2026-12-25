@@ -84,6 +84,8 @@ A harness that measures how well AI coding agents solve programming tasks:
 - Start Postgres + API: `docker compose up -d` (API and docs at http://localhost:8000/docs)
 - Import results: `.venv/bin/python -m harness db import` (idempotent; DB rebuildable from `runs/`)
 - Run the API locally: `.venv/bin/python -m harness serve`
+- Dashboard (Node runs in Docker, not installed on the Mac): build `docker run --rm -v "$PWD/dashboard":/app -w /app node:22-alpine npm run build`; dev server `docker run --rm -it -p 5173:5173 -e VITE_API_TARGET=http://host.docker.internal:8000 -v "$PWD/dashboard":/app -w /app node:22-alpine npm run dev`
+- Everything in one: `docker compose up -d --build`, then http://localhost:8000
 - Auto-sync after run/batch: set `HARNESS_DATABASE_URL=postgresql+psycopg://harness:harness@localhost:5432/harness` in `.env`
 - Postgres tests: `HARNESS_TEST_POSTGRES_URL=postgresql+psycopg://harness:harness@localhost:5432/harness_test .venv/bin/python -m pytest`
 - Task rule: visible/hidden tests must be self-contained (no conftest.py or pytest config); the grader ignores them

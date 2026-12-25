@@ -153,6 +153,15 @@ read-only (no writes, so no auth or races), validated query parameters, CORS onl
 server. **pass@k** = 1 − C(n−c,k)/C(n,k), averaged per task. harness_error out of the
 denominator, but its cost still counted. Tests on SQLite *and* Postgres (`harness_test` only).
 
+## Dashboard (Phase 8)
+
+React + TypeScript + Vite, **no extra libraries**: hash routing in ~12 lines, plain HTML and
+CSS charts. Types mirror the API's Pydantic models, and the build type-checks. Filters live
+in the URL. `useFetch` ignores stale responses. Charts chosen by the question: tiles,
+per-agent bars, agent × task heatmap. One validated blue ramp, dark mode as its own steps,
+status = icon + word, unknown ≠ 0%. Multi-stage Docker build: FastAPI serves the files, one
+port, no CORS.
+
 ## Vocabulary
 
 **Image** = read-only filesystem template (class). **Container** = running instance

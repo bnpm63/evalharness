@@ -17,6 +17,7 @@ both documents the parameter and rejects `?limit=abc` or `?limit=100000` with a 
 before my code runs. Interactive docs are generated at /docs.
 """
 
+import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -30,7 +31,10 @@ from harness import stats
 from harness.db import RunRow, TaskRow, init_db, make_engine
 from harness.results import HARNESS_ERROR
 
-DASHBOARD_DIR = Path(__file__).resolve().parents[1] / "dashboard" / "dist"
+# The built dashboard. In the repo it is dashboard/dist; in the API image the package is
+# installed into site-packages, so the Dockerfile points this at where it copied the files.
+DASHBOARD_DIR = Path(os.environ.get("HARNESS_DASHBOARD_DIR")
+                     or Path(__file__).resolve().parents[1] / "dashboard" / "dist")
 
 
 # --- response shapes ------------------------------------------------------------------

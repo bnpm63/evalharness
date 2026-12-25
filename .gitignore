@@ -22,3 +22,6 @@ dist/
 
 # os
 .DS_Store
+
+# Dashboard build output (rebuilt by npm run build / the API image)
+dashboard/dist/

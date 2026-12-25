@@ -1786,6 +1786,110 @@ write validation and no races between writers.
 
 ---
 
+## Phase 8 — The React dashboard
+
+### What we built
+
+A React + TypeScript single-page app in `dashboard/`, built with Vite. It has four views:
+**Overview** (stat tiles, a pass@1 bar per agent, the leaderboard table and an agent × task
+heatmap), **Runs** (filterable, paginated table), **Run detail** (status, integrity flags,
+hidden-test output, agent log) and **Tasks** (each task's prompt and pass counts). In
+production FastAPI serves the built files, so `docker compose up` gives one URL:
+http://localhost:8000.
+
+### How it works
+
+1. `src/api.ts`: TypeScript interfaces that mirror the Pydantic models in `harness/api.py`,
+   plus `getJson()`. If the API changes shape, `npm run build` (which type-checks first)
+   fails.
+2. `src/hooks.ts`: `useRoute()` reads the URL hash (`#/runs?agent_name=codex`), and
+   `useFetch()` loads data whenever its key changes.
+3. `src/main.tsx` picks the page from the route. Every filter is in the URL, so every view
+   is a shareable link and the back button works.
+4. `src/pages/*.tsx` are the four views. `src/components.tsx` holds the shared pieces:
+   status badges, stat tiles and the tooltip.
+5. In dev, `vite.config.ts` proxies `/api` to the API, so the code always fetches `/api/...`.
+   In production, `Dockerfile.api` builds the dashboard in a Node stage and copies only the
+   built files into the Python image.
+
+### Key concepts
+
+**Single-page app (SPA)**: one HTML page. JavaScript swaps the views without reloading.
+
+**Hash routing**: the view lives after the `#` in the URL. Changing it doesn't reload the
+page or hit the server, so a router is about 12 lines and needs no library.
+
+**Component and hook**: a component is a function that returns UI. A hook (`useState`,
+`useEffect`, or my `useFetch`) is a function that gives a component state or side effects.
+
+**Stale response race**: if you change a filter twice quickly, the first request can answer
+*after* the second. `useFetch` ignores any response that isn't for the latest request.
+
+**Multi-stage Docker build**: one stage has Node and builds the dashboard. The final image
+copies only the output, so Node and `node_modules` never ship.
+
+**Vite dev proxy**: the dev server forwards `/api/*` to port 8000, so the browser sees one
+origin.
+
+### Design decisions (the chart rules I followed)
+
+- **The form follows the question.** Headline numbers are stat tiles, not charts. Pass@1 per
+  agent is a bar per row, because it's one ratio each. Agent × task is a heatmap, because
+  it's a grid of magnitudes. No pie charts, and no chart with two y-axes.
+- **One hue for magnitude.** The heatmap goes from light to dark blue in five bins. 0% is a
+  neutral gray, so "never passed" reads as empty rather than "a little". I ran the ramp
+  through a palette validator in both light and dark mode, rather than eyeballing it.
+- **Dark mode is its own colour steps**, chosen for the dark surface, not an automatic
+  inversion. On dark, more passes = *lighter* blue.
+- **Status is never colour alone.** Each badge has an icon and a word (✓ passed, ✕ failed,
+  ! agent error, ? harness error, ⚑ blocked), for colour-blind readers and printouts.
+  "Blocked" is its own badge: "passed" would be a lie and "failed" would hide that the tests
+  passed.
+- **Unknown isn't zero.** An agent with no scored runs shows "no scored attempts", not an
+  empty bar that would read as 0%.
+- **Tooltips enhance, never gate.** Every value in a tooltip is also in a table, and
+  tooltips also work on keyboard focus.
+- **Refetching dims the old data** instead of flashing a spinner, so the layout never jumps.
+- **Data is rendered as text.** React escapes it, so an agent or task name can never inject
+  HTML.
+
+### Trade-offs
+
+- **No router, chart or UI library.** Four views don't need them, and every dependency is
+  code I'd have to explain. The bars and heatmap are plain HTML and CSS.
+- **No JavaScript unit tests** (that would mean adding Vitest). The type checker catches
+  mismatches with the API, the Python tests cover the API, and I screenshotted every view
+  in light and dark mode with headless Chrome.
+- **Node runs in Docker**, not on my Mac. One less thing to install, and it's the same way
+  the image builds it.
+
+### Likely interview questions
+
+**Q: How does the dashboard stay in sync with the API?**
+The TypeScript interfaces in `api.ts` mirror the API's Pydantic models, and the build
+type-checks before bundling. Change a field in one without the other and the build breaks.
+
+**Q: Why put filters in the URL?**
+Every view becomes a link I can share. The back button works. And there's one source of
+truth for "what am I looking at", so the page and the data can't disagree.
+
+**Q: How did you choose the charts?**
+By the question each one answers. Headline numbers are tiles, one ratio per agent is a bar,
+a grid of magnitudes is a heatmap. One hue for magnitude, status always with an icon and a
+word, and I validated the colours for colour-blindness instead of guessing.
+
+**Q: How is it deployed?**
+A multi-stage Docker build: Node builds the static files, and the Python image copies only
+those. FastAPI serves them from the same origin as the API, so one port and no CORS.
+
+### Explain it yourself
+
+1. Walk through what happens between clicking a heatmap cell and seeing the filtered runs
+   table, naming the files.
+2. Explain the stale-response race and the two lines in `useFetch` that prevent it.
+
+---
+
 ## Phase sections still to come
 
 _(Added as we complete each phase: What we built · How it works · Key concepts ·

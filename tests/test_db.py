@@ -354,3 +354,29 @@ def test_db_import_hides_the_password_when_it_cannot_connect(runs_root):
     assert result.exit_code == 2
     assert "s3cret-pw" not in result.output
     assert "u:***@" in result.output
+
+
+# --- serving the built dashboard ------------------------------------------------------------
+
+def test_the_api_serves_the_built_dashboard_without_shadowing_api_routes(tmp_path, monkeypatch):
+    import harness.api as api_module
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!doctype html><title>dashboard</title>")
+    monkeypatch.setattr(api_module, "DASHBOARD_DIR", dist)
+    client = TestClient(create_app(make_engine("sqlite:///:memory:")))
+
+    assert "dashboard" in client.get("/").text
+    assert client.get("/api/health").json()["status"] == "ok"      # /api still wins
+    assert client.get("/api/runs/nope").status_code == 404           # JSON 404, not the page
+
+
+def test_no_dashboard_build_means_api_only(tmp_path, monkeypatch):
+    import harness.api as api_module
+
+    monkeypatch.setattr(api_module, "DASHBOARD_DIR", tmp_path / "missing")
+    client = TestClient(create_app(make_engine("sqlite:///:memory:")))
+
+    assert client.get("/").status_code == 404
+    assert client.get("/api/health").status_code == 200
